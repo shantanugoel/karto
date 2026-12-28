@@ -1,0 +1,42 @@
+namespace mapdata
+
+pub const NOMINATIM_TTL_S: u64 = 604800u64 // 7 days
+
+/// Searches real-world places via OpenStreetMap Nominatim with caching and offline support.
+pub fn search_places(query: str, opts: FetchOpts) -> Vec<core.GeoSearchResult> needs { MapHttp, MapCache } fails { MapIoError, core.CoreError } {
+    let trimmed = query.trim()
+    if trimmed.len() == 0 {
+        return []
+    }
+    let cache_key = "nominatim/${hash_key_hex(trimmed)}.json"
+    if opts.use_cache && !opts.refresh {
+        if MapCache.read(cache_key, NOMINATIM_TTL_S, opts.offline) is .Some(cached) {
+            let text = std.text.from_utf8_slice(cached.view_of()) catch { _ =>
+                fail MapIoError.DecodeError { msg: "cached Nominatim response is not UTF-8" }
+            }
+            return core.parse_nominatim_json(text)?
+        }
+    }
+    if opts.offline {
+        fail MapIoError.OfflineMiss { msg: "place search '$trimmed' not in offline cache" }
+    }
+    let url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${url_encode(trimmed)}"
+    let resp = MapHttp.get_bytes(url, DEFAULT_USER_AGENT, opts.timeout_s)?
+    if resp.status == 429u64 {
+        fail MapIoError.RateLimited { msg: "Nominatim rate limited (HTTP 429)" }
+    }
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        fail MapIoError.HttpStatus { status: resp.status, msg: "Nominatim HTTP ${resp.status}" }
+    }
+    if opts.use_cache {
+        MapCache.write(cache_key, resp.body.view_of())
+    }
+    let text = std.text.from_utf8_slice(resp.body.view_of()) catch { _ =>
+        fail MapIoError.DecodeError { msg: "Nominatim response is not valid UTF-8" }
+    }
+    let results = core.parse_nominatim_json(text)?
+    if results.len() == 0 {
+        fail MapIoError.NotFound { msg: "no places found for '$trimmed'" }
+    }
+    results
+}

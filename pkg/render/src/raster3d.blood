@@ -1,0 +1,278 @@
+namespace render
+
+/// Display shading mode for the 3D print inspector.
+@derive(Copy, Eq, Show)
+pub enum ShadingMode {
+    Filament
+    Clay
+    Elevation
+    DfmIssues
+}
+
+pub fn ShadingMode.label(m: ShadingMode) -> str {
+    match m {
+        .Filament => "Filament"
+        .Clay => "Clay"
+        .Elevation => "Height"
+        .DfmIssues => "Issues"
+    }
+}
+
+/// Options controlling a 3D software render pass.
+@derive(Copy, Eq, Show)
+pub struct Render3dOpts {
+    pub mode: ShadingMode = .Filament
+    pub slice_enabled: bool = false
+    pub slice_z_mm: f32 = 999.0
+    pub layer_height_mm: f32 = 0.2
+    pub show_wireframe: bool = false
+    pub bg_r: u8 = 20u8
+    pub bg_g: u8 = 24u8
+    pub bg_b: u8 = 32u8
+}
+
+priv fn project_point(vp: math.Mat4, p: core.Vec3f, fw: f32, fh: f32) -> (f32, f32, f32, bool) {
+    let clip = vp.mul_vec4(math.Vec4.new(p.x, p.y, p.z, 1.0))
+    if clip.w <= 0.1 || !std.f32.is_finite(clip.w) {
+        return (0.0, 0.0, 0.0, false)
+    }
+    let inv_w = 1.0 / clip.w
+    let ndc_x = clip.x * inv_w
+    let ndc_y = clip.y * inv_w
+    let ndc_z = clip.z * inv_w
+    let sx = (ndc_x * 0.5 + 0.5) * fw
+    let sy = (0.5 - ndc_y * 0.5) * fh
+    (sx, sy, ndc_z, ndc_z >= 0.0 && ndc_z <= 1.0)
+}
+
+priv fn elevation_color(t: f32) -> (f32, f32, f32) {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    if u < 0.25 {
+        let k = u / 0.25
+        (28.0 + k * 24.0, 74.0 + k * 84.0, 128.0 + k * 34.0)
+    } else if u < 0.55 {
+        let k = (u - 0.25) / 0.30
+        (52.0 + k * 172.0, 158.0 + k * 48.0, 162.0 - k * 36.0)
+    } else if u < 0.85 {
+        let k = (u - 0.55) / 0.30
+        (224.0 + k * 6.0, 206.0 - k * 98.0, 126.0 - k * 54.0)
+    } else {
+        let k = (u - 0.85) / 0.15
+        (230.0 + k * 20.0, 108.0 + k * 136.0, 72.0 + k * 172.0)
+    }
+}
+
+priv fn draw_line_3d(mut fb: Framebuffer, vp: math.Mat4, a: core.Vec3f, b: core.Vec3f, r: u8, g: u8, bl: u8, alpha: f32) {
+    let fw = fb.width.to_f32()
+    let fh = fb.height.to_f32()
+    let (ax, ay, az, aok) = project_point(vp, a, fw, fh)
+    let (bx, by, bz, bok) = project_point(vp, b, fw, fh)
+    let _ = az
+    let _ = bz
+    if !aok && !bok { return }
+    fb.draw_line_2d(std.f32.round(ax).to_i64(), std.f32.round(ay).to_i64(), std.f32.round(bx).to_i64(), std.f32.round(by).to_i64(), r, g, bl, alpha)
+}
+
+priv fn draw_build_plate(mut fb: Framebuffer, vp: math.Mat4, b: core.MeshBounds) {
+    let pad: f32 = 16.0
+    let x0 = b.min_x - pad
+    let x1 = b.max_x + pad
+    let y0 = b.min_y - pad
+    let y1 = b.max_y + pad
+    let step: f32 = 20.0
+    let x = std.f32.floor(x0 / step) * step
+    while x <= x1 {
+        draw_line_3d(mut fb, vp, core.Vec3f.new(x, y0, 0.0), core.Vec3f.new(x, y1, 0.0), 56u8, 64u8, 82u8, 0.35)
+        x = x + step
+    }
+    let y = std.f32.floor(y0 / step) * step
+    while y <= y1 {
+        draw_line_3d(mut fb, vp, core.Vec3f.new(x0, y, 0.0), core.Vec3f.new(x1, y, 0.0), 56u8, 64u8, 82u8, 0.35)
+        y = y + step
+    }
+}
+
+priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+/// Renders `mesh` with software Z-buffering, layer-cut Z clipping, shading modes, and DFM overlays.
+pub fn render_mesh_3d(
+    width: u64,
+    height: u64,
+    mesh: core.Mesh,
+    report: Option<view core.DfmReport>,
+    swaps: Option<view core.LayerSwapPlan>,
+    cam: OrbitCamera,
+    opts: Render3dOpts,
+) -> Framebuffer {
+    let fb = Framebuffer.new(width, height)
+    fb.clear(opts.bg_r, opts.bg_g, opts.bg_b, 255u8)
+    if width == 0u64 || height == 0u64 || mesh.tris.len() == 0u64 {
+        return fb
+    }
+    let fw = width.to_f32()
+    let fh = height.to_f32()
+    let vp = cam.view_proj(fw / fh)
+    let bounds = mesh.bounds()
+    let z_span = std.f32.max(1.0, bounds.size_z())
+
+    draw_build_plate(mut fb, vp, bounds)
+
+    // Precompute screen-space projected vertices once.
+    let v_count = mesh.vertices.len()
+    let proj_x = Vec.filled<f32>(v_count, 0.0)
+    let proj_y = Vec.filled<f32>(v_count, 0.0)
+    let proj_z = Vec.filled<f32>(v_count, 0.0)
+    let proj_ok = Vec.filled<bool>(v_count, false)
+    for i in 0u64..v_count {
+        let (sx, sy, sz, ok) = project_point(vp, mesh.vertices[i], fw, fh)
+        proj_x[i] = sx
+        proj_y[i] = sy
+        proj_z[i] = sz
+        proj_ok[i] = ok
+    }
+
+    // Two directional lights + hemisphere ambient for crisp architectural shading.
+    let l1 = math.Vec3.new(0.55, -0.42, 0.72).normalize_or_zero()
+    let l2 = math.Vec3.new(-0.62, 0.58, 0.52).normalize_or_zero()
+    let eye = cam.eye()
+
+    let max_x_i = width.to_i64() - 1
+    let max_y_i = height.to_i64() - 1
+    let cut_band = std.f32.max(opts.layer_height_mm * 1.15, 0.18)
+
+    for ti in 0u64..mesh.tris.len() {
+        let t = mesh.tris[ti]
+        let ai = t.a.to_u64()
+        let bi = t.b.to_u64()
+        let ci = t.c.to_u64()
+        if !proj_ok[ai] || !proj_ok[bi] || !proj_ok[ci] { continue }
+
+        let v0 = mesh.vertices[ai]
+        let v1 = mesh.vertices[bi]
+        let v2 = mesh.vertices[ci]
+
+        // Quick whole-triangle Z-cut reject when slicing.
+        if opts.slice_enabled {
+            let tri_min_z = std.f32.min(v0.z, std.f32.min(v1.z, v2.z))
+            if tri_min_z > opts.slice_z_mm + 0.001 { continue }
+        }
+
+        let (nf, _) = core.tri_normal_and_area(v0, v1, v2)
+        let n = math.Vec3.new(nf.x, nf.y, nf.z)
+
+        // Backface cull in world space when not slicing.
+        if !opts.slice_enabled {
+            let cx = (v0.x + v1.x + v2.x) * 0.3333333
+            let cy = (v0.y + v1.y + v2.y) * 0.3333333
+            let cz = (v0.z + v1.z + v2.z) * 0.3333333
+            let to_eye = math.Vec3.new(eye.x - cx, eye.y - cy, eye.z - cz)
+            if n.dot(to_eye) <= 0.0 { continue }
+        }
+
+        let x0 = proj_x[ai]
+        let y0 = proj_y[ai]
+        let z0 = proj_z[ai]
+        let x1 = proj_x[bi]
+        let y1 = proj_y[bi]
+        let z1 = proj_z[bi]
+        let x2 = proj_x[ci]
+        let y2 = proj_y[ci]
+        let z2 = proj_z[ci]
+
+        let area = edge_fn(x0, y0, x1, y1, x2, y2)
+        if std.f32.abs(area) < 0.05 { continue }
+        let inv_area = 1.0 / area
+
+        let is_overhang = if report is .Some(rep) {
+            if ti < rep.overhang_tri_mask.len() { rep.overhang_tri_mask[ti] } else { false }
+        } else {
+            false
+        }
+
+        // Shade strength from normal (use abs(dot) so sliced interior walls stay readable).
+        let d1 = std.f32.max(0.0, if opts.slice_enabled { std.f32.abs(n.dot(l1)) } else { n.dot(l1) })
+        let d2 = std.f32.max(0.0, if opts.slice_enabled { std.f32.abs(n.dot(l2)) } else { n.dot(l2) })
+        let hemi = 0.24 + 0.14 * (n.z * 0.5 + 0.5)
+        let shade = std.f32.clamp(hemi + d1 * 0.62 + d2 * 0.28, 0.22, 1.15)
+
+        let min_x = std.num.max<i64>(0, std.f32.floor(std.f32.min(x0, std.f32.min(x1, x2))).to_i64())
+        let max_x = std.num.min<i64>(max_x_i, std.f32.ceil(std.f32.max(x0, std.f32.max(x1, x2))).to_i64())
+        let min_y = std.num.max<i64>(0, std.f32.floor(std.f32.min(y0, std.f32.min(y1, y2))).to_i64())
+        let max_y = std.num.min<i64>(max_y_i, std.f32.ceil(std.f32.max(y0, std.f32.max(y1, y2))).to_i64())
+
+        for py in min_y..=max_y {
+            let pfy = py.to_f32() + 0.5
+            let row = py.to_u64() * width
+            for px in min_x..=max_x {
+                let pfx = px.to_f32() + 0.5
+                let w0 = edge_fn(x1, y1, x2, y2, pfx, pfy) * inv_area
+                if w0 < 0.0 { continue }
+                let w1 = edge_fn(x2, y2, x0, y0, pfx, pfy) * inv_area
+                if w1 < 0.0 { continue }
+                let w2 = 1.0 - w0 - w1
+                if w2 < 0.0 { continue }
+
+                let pz = w0 * z0 + w1 * z1 + w2 * z2
+                let idx = row + px.to_u64()
+                if pz >= fb.depth[idx] || pz < 0.0 { continue }
+
+                let wz = w0 * v0.z + w1 * v1.z + w2 * v2.z
+                if opts.slice_enabled && wz > opts.slice_z_mm + 0.001 { continue }
+
+                fb.depth[idx] = pz
+
+                let (br, bg, bb) = if opts.slice_enabled && wz >= opts.slice_z_mm - cut_band {
+                    (56.0f32, 224.0f32, 255.0f32)
+                } else {
+                    match opts.mode {
+                        .Filament => {
+                            let rgb = if swaps is .Some(plan) {
+                                plan.color_at_z(wz.to_f64())
+                            } else {
+                                core.Rgb.new(212u8, 206u8, 194u8)
+                            }
+                            (rgb.r.to_f32() * shade, rgb.g.to_f32() * shade, rgb.b.to_f32() * shade)
+                        }
+                        .Clay => (222.0f32 * shade, 214.0f32 * shade, 202.0f32 * shade)
+                        .Elevation => {
+                            let (er, eg, eb) = elevation_color((wz - bounds.min_z) / z_span)
+                            (er * shade, eg * shade, eb * shade)
+                        }
+                        .DfmIssues => {
+                            if is_overhang {
+                                let os = std.f32.max(shade, 0.78)
+                                (244.0f32 * os, 58.0f32 * os, 58.0f32 * os)
+                            } else {
+                                (138.0f32 * shade, 146.0f32 * shade, 158.0f32 * shade)
+                            }
+                        }
+                    }
+                }
+                let p = idx * 4u64
+                fb.rgba[p] = std.f32.clamp(br, 0.0, 255.0).to_u8()
+                fb.rgba[p + 1u64] = std.f32.clamp(bg, 0.0, 255.0).to_u8()
+                fb.rgba[p + 2u64] = std.f32.clamp(bb, 0.0, 255.0).to_u8()
+                fb.rgba[p + 3u64] = 255u8
+            }
+        }
+
+        if opts.show_wireframe && mesh.tris.len() <= 60000u64 {
+            fb.draw_line_2d(x0.to_i64(), y0.to_i64(), x1.to_i64(), y1.to_i64(), 16u8, 20u8, 28u8, 0.35)
+            fb.draw_line_2d(x1.to_i64(), y1.to_i64(), x2.to_i64(), y2.to_i64(), 16u8, 20u8, 28u8, 0.35)
+            fb.draw_line_2d(x2.to_i64(), y2.to_i64(), x0.to_i64(), y0.to_i64(), 16u8, 20u8, 28u8, 0.35)
+        }
+    }
+
+    // Highlight boundary / non-manifold edges in bright magenta when inspecting DFM issues.
+    if opts.mode is .DfmIssues {
+        if report is .Some(rep) {
+            for pe in rep.problem_edges {
+                draw_line_3d(mut fb, vp, pe.0, pe.1, 255u8, 48u8, 210u8, 0.95)
+            }
+        }
+    }
+
+    fb
+}

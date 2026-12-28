@@ -1,0 +1,413 @@
+namespace core
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeKey {
+    u: u32
+    v: u32
+}
+
+priv fn uedge(a: u32, b: u32) -> EdgeKey {
+    if a < b { EdgeKey { u: a, v: b } } else { EdgeKey { u: b, v: a } }
+}
+
+/// Independent mesh and FDM printability audit result.
+/// Also stores offending triangle indices and problem edge pairs for 3D viewer highlighting.
+pub struct DfmReport {
+    pub vertex_count: u64
+    pub edge_count: u64
+    pub tri_count: u64
+    pub euler_char: i64
+    pub bounds: MeshBounds
+    pub signed_volume_mm3: f64
+    pub degenerate_tris: u64
+    pub boundary_edges: u64
+    pub non_manifold_edges: u64
+    pub non_manifold_vertices: u64
+    pub inconsistent_winding_edges: u64
+    pub shell_count: u64
+    pub overhang_tris: u64
+    pub max_overhang_deg: f64
+    pub watertight: bool
+    pub manifold_edges: bool
+    pub manifold_vertices: bool
+    pub positive_volume: bool
+    pub single_shell: bool
+    pub grounded: bool
+    pub fits_bed: bool
+    pub layer_aligned: bool
+    pub passed: bool
+    pub overhang_tri_mask: Vec<bool>
+    pub problem_edges: Vec<(Vec3f, Vec3f)>
+}
+
+/// Serializable JSON summary for CLI `--json` output.
+@derive(std.Json, Eq, Show)
+pub struct DfmReportJson {
+    pub passed: bool
+    pub vertex_count: u64
+    pub edge_count: u64
+    pub tri_count: u64
+    pub euler_char: i64
+    pub size_x_mm: f64
+    pub size_y_mm: f64
+    pub size_z_mm: f64
+    pub volume_cm3: f64
+    pub degenerate_tris: u64
+    pub boundary_edges: u64
+    pub non_manifold_edges: u64
+    pub non_manifold_vertices: u64
+    pub inconsistent_winding_edges: u64
+    pub shell_count: u64
+    pub overhang_tris: u64
+    pub max_overhang_deg: f64
+    pub watertight: bool
+    pub manifold_edges: bool
+    pub manifold_vertices: bool
+    pub positive_volume: bool
+    pub single_shell: bool
+    pub grounded: bool
+    pub fits_bed: bool
+    pub layer_aligned: bool
+}
+
+pub fn DfmReport.to_json_summary(r: DfmReport) -> DfmReportJson {
+    DfmReportJson {
+        passed: r.passed
+        vertex_count: r.vertex_count
+        edge_count: r.edge_count
+        tri_count: r.tri_count
+        euler_char: r.euler_char
+        size_x_mm: r.bounds.size_x().to_f64()
+        size_y_mm: r.bounds.size_y().to_f64()
+        size_z_mm: r.bounds.size_z().to_f64()
+        volume_cm3: r.signed_volume_mm3 / 1000.0
+        degenerate_tris: r.degenerate_tris
+        boundary_edges: r.boundary_edges
+        non_manifold_edges: r.non_manifold_edges
+        non_manifold_vertices: r.non_manifold_vertices
+        inconsistent_winding_edges: r.inconsistent_winding_edges
+        shell_count: r.shell_count
+        overhang_tris: r.overhang_tris
+        max_overhang_deg: r.max_overhang_deg
+        watertight: r.watertight
+        manifold_edges: r.manifold_edges
+        manifold_vertices: r.manifold_vertices
+        positive_volume: r.positive_volume
+        single_shell: r.single_shell
+        grounded: r.grounded
+        fits_bed: r.fits_bed
+        layer_aligned: r.layer_aligned
+    }
+}
+
+priv fn push_u32_vec(mut map: Map<EdgeKey, Vec<u32>>, k: EdgeKey, tri_idx: u32) {
+    if map.get_view(k) is .Some(_) {
+        // Re-insert via remove + push to mutate owned Vec in place without borrowing conflict.
+        if map.remove(k) is .Some(list) {
+            list.push(tri_idx)
+            map.insert(k, move list)
+        }
+    } else {
+        map.insert(k, [tri_idx])
+    }
+}
+
+priv fn bump_count(mut map: Map<EdgeKey, u32>, k: EdgeKey) {
+    let prev = map.lookup(k) ?? 0u32
+    map.insert(k, prev + 1u32)
+}
+
+/// Counts connected fan components around a single vertex `v` from its incident triangles.
+/// A 2-manifold vertex has exactly 1 connected fan component (open or closed ring).
+priv fn count_vertex_fans(v: u32, tris_at_v: [u32], mesh_tris: [Tri]) -> u64 {
+    let k = tris_at_v.len()
+    if k <= 1u64 { return k }
+    // Collect the other two vertex indices of each incident triangle.
+    let others: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(k)
+    for ti in tris_at_v {
+        let t = mesh_tris[ti.to_u64()]
+        if t.a == v {
+            others.push((t.b, t.c))
+        } else if t.b == v {
+            others.push((t.c, t.a))
+        } else {
+            others.push((t.a, t.b))
+        }
+    }
+    let visited = Vec.filled<bool>(k, false)
+    let comps: u64 = 0u64
+    let stack: Vec<u64> = []
+    for start in 0u64..k {
+        if visited[start] { continue }
+        comps = comps + 1u64
+        visited[start] = true
+        stack.clear()
+        stack.push(start)
+        while stack.len() > 0u64 {
+            let cur = stack.pop() ?? 0u64
+            let (p0, p1) = others[cur]
+            for j in 0u64..k {
+                if visited[j] { continue }
+                let (q0, q1) = others[j]
+                if q0 == p0 || q0 == p1 || q1 == p0 || q1 == p1 {
+                    visited[j] = true
+                    stack.push(j)
+                }
+            }
+        }
+    }
+    comps
+}
+
+/// Independently verifies mesh topology, orientation, volume, shells, and FDM printability.
+pub fn verify_mesh(mesh: Mesh, profile: PrinterProfile) -> DfmReport {
+    let v_count = mesh.vertices.len()
+    let t_count = mesh.tris.len()
+    let bounds = mesh.bounds()
+    let overhang_mask = Vec.filled<bool>(t_count, false)
+    let problem_edges: Vec<(Vec3f, Vec3f)> = []
+
+    if v_count == 0u64 || t_count == 0u64 {
+        return DfmReport {
+            vertex_count: v_count
+            edge_count: 0u64
+            tri_count: t_count
+            euler_char: 0
+            bounds
+            signed_volume_mm3: 0.0
+            degenerate_tris: 0u64
+            boundary_edges: 0u64
+            non_manifold_edges: 0u64
+            non_manifold_vertices: 0u64
+            inconsistent_winding_edges: 0u64
+            shell_count: 0u64
+            overhang_tris: 0u64
+            max_overhang_deg: 0.0
+            watertight: false
+            manifold_edges: false
+            manifold_vertices: false
+            positive_volume: false
+            single_shell: false
+            grounded: false
+            fits_bed: false
+            layer_aligned: false
+            passed: false
+            overhang_tri_mask: move overhang_mask
+            problem_edges: move problem_edges
+        }
+    }
+
+    let directed: Map<EdgeKey, u32> = Map.new<EdgeKey, u32>()
+    let undirected_tris: Map<EdgeKey, Vec<u32>> = Map.new<EdgeKey, Vec<u32>>()
+    let inc_tris: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(v_count, [])
+
+    let degenerate: u64 = 0u64
+    let vol6: f64 = 0.0
+    let overhang_tris: u64 = 0u64
+    let max_overhang: f64 = 0.0
+    let layer_aligned = true
+    let lh = std.f64.max(0.05, profile.layer_height_mm)
+
+    for ti in 0u64..t_count {
+        let t = mesh.tris[ti]
+        let ai = t.a.to_u64()
+        let bi = t.b.to_u64()
+        let ci = t.c.to_u64()
+        if ai >= v_count || bi >= v_count || ci >= v_count || t.a == t.b || t.b == t.c || t.c == t.a {
+            degenerate = degenerate + 1u64
+            continue
+        }
+        let v0 = mesh.vertices[ai]
+        let v1 = mesh.vertices[bi]
+        let v2 = mesh.vertices[ci]
+        if !std.f32.is_finite(v0.x) || !std.f32.is_finite(v0.y) || !std.f32.is_finite(v0.z)
+            || !std.f32.is_finite(v1.x) || !std.f32.is_finite(v1.y) || !std.f32.is_finite(v1.z)
+            || !std.f32.is_finite(v2.x) || !std.f32.is_finite(v2.y) || !std.f32.is_finite(v2.z) {
+            degenerate = degenerate + 1u64
+            continue
+        }
+        let (n, area) = tri_normal_and_area(v0, v1, v2)
+        if area < 1e-9 {
+            degenerate = degenerate + 1u64
+        }
+
+        // Signed volume contribution: dot(v0, cross(v1, v2)) / 6.
+        let x1 = v1.x.to_f64()
+        let y1 = v1.y.to_f64()
+        let z1 = v1.z.to_f64()
+        let x2 = v2.x.to_f64()
+        let y2 = v2.y.to_f64()
+        let z2 = v2.z.to_f64()
+        vol6 = vol6 + v0.x.to_f64() * (y1 * z2 - z1 * y2)
+            + v0.y.to_f64() * (z1 * x2 - x1 * z2)
+            + v0.z.to_f64() * (x1 * y2 - y1 * x2)
+
+        // Overhang check: downward normal not resting on build plate z=0.
+        let min_z = std.f32.min(v0.z, std.f32.min(v1.z, v2.z)).to_f64()
+        if n.z < -0.001 && min_z > 0.05 {
+            let deg = std.f64.asin(std.f64.clamp(-n.z.to_f64(), 0.0, 1.0)) * 57.29577951308232
+            if deg > max_overhang { max_overhang = deg }
+            if deg > 45.0 {
+                overhang_tris = overhang_tris + 1u64
+                overhang_mask[ti] = true
+            }
+        }
+        // Layer alignment check on upward horizontal faces.
+        if n.z > 0.999 {
+            let z_val = v0.z.to_f64()
+            let nearest = std.f64.round(z_val / lh) * lh
+            if std.f64.abs(z_val - nearest) > 0.02 {
+                layer_aligned = false
+            }
+        }
+
+        let ti_u = ti.to_u32()
+        bump_count(mut directed, EdgeKey { u: t.a, v: t.b })
+        bump_count(mut directed, EdgeKey { u: t.b, v: t.c })
+        bump_count(mut directed, EdgeKey { u: t.c, v: t.a })
+
+        push_u32_vec(mut undirected_tris, uedge(t.a, t.b), ti_u)
+        push_u32_vec(mut undirected_tris, uedge(t.b, t.c), ti_u)
+        push_u32_vec(mut undirected_tris, uedge(t.c, t.a), ti_u)
+
+        inc_tris[ai].push(ti_u)
+        inc_tris[bi].push(ti_u)
+        inc_tris[ci].push(ti_u)
+    }
+
+    let boundary_edges: u64 = 0u64
+    let non_manifold_edges: u64 = 0u64
+    let inconsistent_winding: u64 = 0u64
+    let edge_keys = undirected_tris.keys_view()
+    let e_count = edge_keys.len()
+
+    // Triangle adjacency list for shell counting.
+    let tri_adj: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(t_count, [])
+    for ek in edge_keys {
+        let .Some(tlist) = undirected_tris.get_view(ek) else { continue }
+        let deg = tlist.len()
+        if deg == 1u64 {
+            boundary_edges = boundary_edges + 1u64
+            if problem_edges.len() < 4096u64 {
+                problem_edges.push((mesh.vertices[ek.u.to_u64()], mesh.vertices[ek.v.to_u64()]))
+            }
+        } else if deg > 2u64 {
+            non_manifold_edges = non_manifold_edges + 1u64
+            if problem_edges.len() < 4096u64 {
+                problem_edges.push((mesh.vertices[ek.u.to_u64()], mesh.vertices[ek.v.to_u64()]))
+            }
+        } else if deg == 2u64 {
+            let ta = tlist[0].to_u64()
+            let tb = tlist[1].to_u64()
+            tri_adj[ta].push(tlist[1])
+            tri_adj[tb].push(tlist[0])
+        }
+    }
+
+    // Directed half-edge check detects flipped adjacent triangles sharing an undirected edge.
+    let dir_keys = directed.keys_view()
+    for dk in dir_keys {
+        let .Some(cnt) = directed.get_view(dk) else { continue }
+        if cnt > 1u32 {
+            inconsistent_winding = inconsistent_winding + 1u64
+        }
+    }
+
+    // Non-manifold vertex fan check.
+    let non_manifold_verts: u64 = 0u64
+    for vi in 0u64..v_count {
+        if inc_tris[vi].len() == 0u64 { continue }
+        if count_vertex_fans(vi.to_u32(), inc_tris[vi].view_of(), mesh.tris.view_of()) > 1u64 {
+            non_manifold_verts = non_manifold_verts + 1u64
+        }
+    }
+
+    // Connected shell counting (BFS over triangle edge adjacency).
+    let seen = Vec.filled<bool>(t_count, false)
+    let shell_count: u64 = 0u64
+    let stack: Vec<u64> = []
+    for start in 0u64..t_count {
+        if seen[start] { continue }
+        shell_count = shell_count + 1u64
+        seen[start] = true
+        stack.clear()
+        stack.push(start)
+        while stack.len() > 0u64 {
+            let cur = stack.pop() ?? 0u64
+            for nb in tri_adj[cur] {
+                let nbu = nb.to_u64()
+                if !seen[nbu] {
+                    seen[nbu] = true
+                    stack.push(nbu)
+                }
+            }
+        }
+    }
+
+    let vol = vol6 / 6.0
+    let watertight = boundary_edges == 0u64
+    let manifold_edges = non_manifold_edges == 0u64 && inconsistent_winding == 0u64
+    let manifold_vertices = non_manifold_verts == 0u64
+    let positive_volume = vol > 0.0
+    let single_shell = shell_count == 1u64
+    let grounded = std.f32.abs(bounds.min_z) <= 0.02
+    let fits_bed = bounds.size_x().to_f64() <= profile.bed_max_mm + 0.01 && bounds.size_y().to_f64() <= profile.bed_max_mm + 0.01
+    let passed = watertight && manifold_edges && manifold_vertices && degenerate == 0u64
+        && positive_volume && single_shell && overhang_tris == 0u64 && grounded && fits_bed
+
+    DfmReport {
+        vertex_count: v_count
+        edge_count: e_count
+        tri_count: t_count
+        euler_char: v_count.to_i64() - e_count.to_i64() + t_count.to_i64()
+        bounds
+        signed_volume_mm3: vol
+        degenerate_tris: degenerate
+        boundary_edges
+        non_manifold_edges
+        non_manifold_vertices: non_manifold_verts
+        inconsistent_winding_edges: inconsistent_winding
+        shell_count
+        overhang_tris
+        max_overhang_deg: max_overhang
+        watertight
+        manifold_edges
+        manifold_vertices
+        positive_volume
+        single_shell
+        grounded
+        fits_bed
+        layer_aligned
+        passed
+        overhang_tri_mask: move overhang_mask
+        problem_edges: move problem_edges
+    }
+}
+
+priv fn status_tag(ok: bool) -> str {
+    if ok { "[PASS]" } else { "[FAIL]" }
+}
+
+/// Formats a human-readable printability audit report.
+pub fn format_report(r: DfmReport, swaps: Option<LayerSwapPlan>) -> str {
+    let verdict = if r.passed { "PRINTABLE (DFM PASS)" } else { "ISSUES DETECTED (DFM FAIL)" }
+    let out = "=== MapTo3D Mesh & DFM Report: $verdict ===\n"
+    out.push("Dimensions : ${fmt_fixed(r.bounds.size_x().to_f64(), 1)} x ${fmt_fixed(r.bounds.size_y().to_f64(), 1)} x ${fmt_fixed(r.bounds.size_z().to_f64(), 1)} mm\n")
+    out.push("Geometry   : ${r.vertex_count} verts, ${r.edge_count} edges, ${r.tri_count} tris (Euler X=${r.euler_char})\n")
+    out.push("Volume     : ${fmt_fixed(r.signed_volume_mm3 / 1000.0, 2)} cm^3\n")
+    out.push("${status_tag(r.watertight)} Watertight (boundary edges: ${r.boundary_edges})\n")
+    out.push("${status_tag(r.manifold_edges)} 2-Manifold edges (non-manifold: ${r.non_manifold_edges}, flipped: ${r.inconsistent_winding_edges})\n")
+    out.push("${status_tag(r.manifold_vertices)} 2-Manifold vertices (pinch vertices: ${r.non_manifold_vertices})\n")
+    out.push("${status_tag(r.degenerate_tris == 0u64)} Degenerate triangles: ${r.degenerate_tris}\n")
+    out.push("${status_tag(r.positive_volume)} Positive outward volume\n")
+    out.push("${status_tag(r.single_shell)} Single connected shell (shells: ${r.shell_count})\n")
+    out.push("${status_tag(r.overhang_tris == 0u64)} Overhangs <= 45 deg (violations: ${r.overhang_tris}, max: ${fmt_fixed(r.max_overhang_deg, 1)} deg)\n")
+    out.push("${status_tag(r.grounded)} Grounded on z=0 (min z: ${fmt_fixed(r.bounds.min_z.to_f64(), 3)} mm)\n")
+    out.push("${status_tag(r.fits_bed)} Fits printer bed\n")
+    out.push("${status_tag(r.layer_aligned)} Horizontal faces aligned to layer height\n")
+    if swaps is .Some(plan) {
+        out.push("\n")
+        out.push(plan.format_guide())
+    }
+    out
+}

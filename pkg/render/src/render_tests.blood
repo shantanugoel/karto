@@ -1,0 +1,107 @@
+namespace render
+
+priv fn count_non_bg(fb: Framebuffer, br: u8, bg: u8, bb: u8) -> u64 {
+    let n = fb.width * fb.height
+    let c: u64 = 0u64
+    for i in 0u64..n {
+        let p = i * 4u64
+        if fb.rgba[p] != br || fb.rgba[p + 1u64] != bg || fb.rgba[p + 2u64] != bb {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+priv fn count_red_pixels(fb: Framebuffer) -> u64 {
+    let n = fb.width * fb.height
+    let c: u64 = 0u64
+    for i in 0u64..n {
+        let p = i * 4u64
+        let r = fb.rgba[p].to_i64()
+        let g = fb.rgba[p + 1u64].to_i64()
+        let b = fb.rgba[p + 2u64].to_i64()
+        if r > 120 && r > g + 60 && r > b + 60 {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+test "3D software rasterizer renders all shading modes and layer cut" {
+    let center = core.GeoCoord.new(35.6595, 139.7005)
+    let map = core.sample_demo_map(center)
+    let cfg = core.BuildConfig { center, radius_m: 400.0, size_mm: 80.0, cell_mm: 0.8, title: "TEST", ..core.BuildConfig {} }
+    let (hf, plan, _) = core.build_heightfield(map, cfg)
+    let _ = core.sanitize_heightfield(mut hf, cfg.profile)
+    let mesh = core.mesh_heightfield(hf)
+    let report = core.verify_mesh(mesh, cfg.profile)
+    let cam = OrbitCamera.fit_bounds(mesh.bounds())
+
+    let modes: [ShadingMode; 4] = [.Filament, .Clay, .Elevation, .DfmIssues]
+    for mode in modes {
+        let opts = Render3dOpts { mode, ..Render3dOpts {} }
+        let fb = render_mesh_3d(160u64, 120u64, mesh, .Some(report), .Some(plan), cam, opts)
+        assert count_non_bg(fb, opts.bg_r, opts.bg_g, opts.bg_b) > 500u64
+    }
+
+    let full_fb = render_mesh_3d(160u64, 120u64, mesh, .Some(report), .Some(plan), cam, Render3dOpts {})
+    let cut_opts = Render3dOpts { slice_enabled: true, slice_z_mm: 1.6, layer_height_mm: 0.2, ..Render3dOpts {} }
+    let cut_fb = render_mesh_3d(160u64, 120u64, mesh, .Some(report), .Some(plan), cam, cut_opts)
+    assert full_fb.rgba != cut_fb.rgba
+
+    let ppm = encode_ppm(full_fb)
+    let hdr = std.text.from_utf8_slice(ppm.view_of()[0..15])?
+    assert hdr == "P6\n160 120\n255\n"
+    assert ppm.len() == 15u64 + 160u64 * 120u64 * 3u64
+}
+
+test "DFM issues mode highlights overhang triangles in red" {
+    // Floating cube has downward bottom faces flagged as overhangs.
+    let verts: Vec<core.Vec3f> = [
+        core.Vec3f.new(0.0, 0.0, 10.0),
+        core.Vec3f.new(20.0, 0.0, 10.0),
+        core.Vec3f.new(20.0, 20.0, 10.0),
+        core.Vec3f.new(0.0, 20.0, 10.0),
+        core.Vec3f.new(0.0, 0.0, 20.0),
+        core.Vec3f.new(20.0, 0.0, 20.0),
+        core.Vec3f.new(20.0, 20.0, 20.0),
+        core.Vec3f.new(0.0, 20.0, 20.0),
+    ]
+    let tris: Vec<core.Tri> = [
+        core.Tri { a: 0u32, b: 2u32, c: 1u32 },
+        core.Tri { a: 0u32, b: 3u32, c: 2u32 },
+        core.Tri { a: 4u32, b: 5u32, c: 6u32 },
+        core.Tri { a: 4u32, b: 6u32, c: 7u32 },
+        core.Tri { a: 0u32, b: 1u32, c: 5u32 },
+        core.Tri { a: 0u32, b: 5u32, c: 4u32 },
+        core.Tri { a: 2u32, b: 3u32, c: 7u32 },
+        core.Tri { a: 2u32, b: 7u32, c: 6u32 },
+        core.Tri { a: 3u32, b: 0u32, c: 4u32 },
+        core.Tri { a: 3u32, b: 4u32, c: 7u32 },
+        core.Tri { a: 1u32, b: 2u32, c: 6u32 },
+        core.Tri { a: 1u32, b: 6u32, c: 5u32 },
+    ]
+    let mesh = core.Mesh { vertices: move verts, tris: move tris }
+    let rep = core.verify_mesh(mesh, core.PrinterProfile.default())
+    assert rep.overhang_tris >= 2u64
+    let cam = OrbitCamera {
+        target: math.Vec3.new(10.0, 10.0, 10.0)
+        yaw: -0.7
+        pitch: -0.6
+        distance: 60.0
+        fov_y: 0.72
+    }
+    let fb = render_mesh_3d(120u64, 100u64, mesh, .Some(rep), .None, cam, Render3dOpts { mode: .DfmIssues, ..Render3dOpts {} })
+    assert count_red_pixels(fb) > 20u64
+}
+
+test "2D map viewport renders footprint overlay without tiles" {
+    let center = core.GeoCoord.new(35.6595, 139.7005)
+    let coords = visible_tile_coords(320u64, 240u64, center, 15u32)
+    assert coords.len() >= 2u64
+    let shapes: [core.PlaqueShape; 3] = [.Rect, .Rounded, .Circle]
+    for sh in shapes {
+        let fb = render_map_viewport(240u64, 180u64, center, 15u32, 350.0, sh, [])
+        assert count_non_bg(fb, 24u8, 30u8, 40u8) > 100u64
+    }
+}

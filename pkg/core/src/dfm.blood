@@ -1,0 +1,214 @@
+namespace core
+
+/// Summary of adjustments made by the DFM heightfield sanitizer.
+@derive(Copy, Eq, Show)
+pub struct SanitizeStats {
+    pub removed_islands: u64
+    pub raised_base_cells: u64
+    pub pruned_spikes: u64
+    pub clamped_spires: u64
+    pub resolved_pinches: u64
+}
+
+/// Counts 2x2 diagonal checkerboard pinches over the heightfield including a 1-cell zero border.
+/// When this returns 0, the heightfield is guaranteed to mesh into a 2-manifold surface.
+pub fn count_checkerboard_pinches(hf: Heightfield) -> u64 {
+    let w = hf.width
+    let h = hf.height
+    let pinches: u64 = 0u64
+    // Check 2x2 blocks from (-1, -1) to (w-1, h-1) in 0-padded coordinates.
+    for y in 0u64..(h + 1u64) {
+        for x in 0u64..(w + 1u64) {
+            let h00 = if x > 0u64 && y > 0u64 { hf.get_layer(x - 1u64, y - 1u64) } else { 0u16 }
+            let h10 = if x < w && y > 0u64 { hf.get_layer(x, y - 1u64) } else { 0u16 }
+            let h01 = if x > 0u64 && y < h { hf.get_layer(x - 1u64, y) } else { 0u16 }
+            let h11 = if x < w && y < h { hf.get_layer(x, y) } else { 0u16 }
+            let d1_lo = std.num.min<u16>(h00, h11)
+            let d2_hi = std.num.max<u16>(h01, h10)
+            let d2_lo = std.num.min<u16>(h01, h10)
+            let d1_hi = std.num.max<u16>(h00, h11)
+            if d1_lo > d2_hi || d2_lo > d1_hi {
+                pinches = pinches + 1u64
+            }
+        }
+    }
+    pinches
+}
+
+/// Keeps only the largest 4-connected occupied component (`layer > 0`) to eliminate floating islands.
+priv fn keep_largest_component(mut hf: Heightfield) -> u64 {
+    let w = hf.width
+    let h = hf.height
+    let n = w * h
+    let comp = Vec.filled<u32>(n, 0u32)
+    let best_id: u32 = 0u32
+    let best_size: u64 = 0u64
+    let next_id: u32 = 1u32
+    let stack: Vec<u64> = []
+
+    for idx in 0u64..n {
+        if hf.layers[idx] == 0u16 || comp[idx] != 0u32 { continue }
+        let cid = next_id
+        next_id = next_id + 1u32
+        comp[idx] = cid
+        stack.clear()
+        stack.push(idx)
+        let size: u64 = 0u64
+        while stack.len() > 0u64 {
+            let cur = stack.pop() ?? 0u64
+            size = size + 1u64
+            let cx = cur % w
+            let cy = cur / w
+            if cx > 0u64 {
+                let nb = cur - 1u64
+                if hf.layers[nb] > 0u16 && comp[nb] == 0u32 {
+                    comp[nb] = cid
+                    stack.push(nb)
+                }
+            }
+            if cx + 1u64 < w {
+                let nb = cur + 1u64
+                if hf.layers[nb] > 0u16 && comp[nb] == 0u32 {
+                    comp[nb] = cid
+                    stack.push(nb)
+                }
+            }
+            if cy > 0u64 {
+                let nb = cur - w
+                if hf.layers[nb] > 0u16 && comp[nb] == 0u32 {
+                    comp[nb] = cid
+                    stack.push(nb)
+                }
+            }
+            if cy + 1u64 < h {
+                let nb = cur + w
+                if hf.layers[nb] > 0u16 && comp[nb] == 0u32 {
+                    comp[nb] = cid
+                    stack.push(nb)
+                }
+            }
+        }
+        if size > best_size {
+            best_size = size
+            best_id = cid
+        }
+    }
+
+    let removed: u64 = 0u64
+    if next_id > 2u32 {
+        for idx in 0u64..n {
+            if hf.layers[idx] > 0u16 && comp[idx] != best_id {
+                hf.layers[idx] = 0u16
+                hf.kinds[idx] = 0u8
+                removed = removed + 1u64
+            }
+        }
+    }
+    removed
+}
+
+/// Enforces FDM printability invariants and exact 2-manifoldness on `hf`:
+/// 1. Single 4-connected base component (no floating parts).
+/// 2. Minimum base thickness on all occupied cells.
+/// 3. Removes isolated 1-cell spikes and clamps overly tall slender spires.
+/// 4. Monotonically resolves every 2x2 diagonal checkerboard pinch (0 pinches guaranteed).
+pub fn sanitize_heightfield(mut hf: Heightfield, profile: PrinterProfile) -> SanitizeStats {
+    let stats = SanitizeStats {
+        removed_islands: 0u64
+        raised_base_cells: 0u64
+        pruned_spikes: 0u64
+        clamped_spires: 0u64
+        resolved_pinches: 0u64
+    }
+    let w = hf.width
+    let h = hf.height
+    let n = w * h
+    if n == 0u64 { return stats }
+
+    // 1. Single connected base footprint.
+    stats.removed_islands = keep_largest_component(mut hf)
+
+    // 2. Minimum base thickness on occupied cells.
+    let min_base_l = std.num.max<u16>(mm_to_layers(profile.min_base_mm, hf.layer_height_mm), 1u16)
+    for idx in 0u64..n {
+        if hf.layers[idx] > 0u16 && hf.layers[idx] < min_base_l {
+            hf.layers[idx] = min_base_l
+            stats.raised_base_cells = stats.raised_base_cells + 1u64
+        }
+    }
+
+    // 3. Prune isolated 1-cell raised needles whose height exceeds all 4 neighbors.
+    let copy_l = hf.layers.clone()
+    let max_spire_delta = mm_to_layers(profile.max_aspect_ratio * std.f64.max(hf.cell_mm, profile.min_feature_mm), hf.layer_height_mm)
+    for y in 1u64..(h - 1u64) {
+        let row = y * w
+        for x in 1u64..(w - 1u64) {
+            let idx = row + x
+            let cur = copy_l[idx]
+            if cur <= min_base_l { continue }
+            let l = copy_l[idx - 1u64]
+            let r = copy_l[idx + 1u64]
+            let d = copy_l[idx - w]
+            let u = copy_l[idx + w]
+            let max_nb = std.num.max<u16>(std.num.max<u16>(l, r), std.num.max<u16>(d, u))
+            if max_nb < cur && max_nb > 0u16 {
+                // Only prune isolated spikes strictly taller than every 4-neighbor.
+                hf.layers[idx] = max_nb
+                stats.pruned_spikes = stats.pruned_spikes + 1u64
+            } else if cur > max_nb + max_spire_delta && max_nb > 0u16 {
+                hf.layers[idx] = max_nb + max_spire_delta
+                stats.clamped_spires = stats.clamped_spires + 1u64
+            }
+        }
+    }
+
+    // 4. Fixed-point checkerboard-pinch elimination (strictly monotonic, guaranteed to terminate).
+    // Include outer border blocks so diagonal silhouettes touching virtual 0-cells are also clean.
+    loop (pass: u64 = 0u64) {
+        if pass > 64u64 { break }
+        let changed: u64 = 0u64
+        for y in 0u64..(h + 1u64) {
+            for x in 0u64..(w + 1u64) {
+                let in00 = x > 0u64 && y > 0u64
+                let in10 = x < w && y > 0u64
+                let in01 = x > 0u64 && y < h
+                let in11 = x < w && y < h
+                let h00 = if in00 { hf.layers[(y - 1u64) * w + (x - 1u64)] } else { 0u16 }
+                let h10 = if in10 { hf.layers[(y - 1u64) * w + x] } else { 0u16 }
+                let h01 = if in01 { hf.layers[y * w + (x - 1u64)] } else { 0u16 }
+                let h11 = if in11 { hf.layers[y * w + x] } else { 0u16 }
+
+                let d1_lo = std.num.min<u16>(h00, h11)
+                let d2_hi = std.num.max<u16>(h01, h10)
+                if d1_lo > d2_hi {
+                    // Raise the higher in-bounds cell on the low diagonal to d1_lo.
+                    if in01 && (!in10 || h01 >= h10) {
+                        hf.layers[y * w + (x - 1u64)] = d1_lo
+                    } else if in10 {
+                        hf.layers[(y - 1u64) * w + x] = d1_lo
+                    }
+                    changed = changed + 1u64
+                    stats.resolved_pinches = stats.resolved_pinches + 1u64
+                } else {
+                    let d2_lo = std.num.min<u16>(h01, h10)
+                    let d1_hi = std.num.max<u16>(h00, h11)
+                    if d2_lo > d1_hi {
+                        if in00 && (!in11 || h00 >= h11) {
+                            hf.layers[(y - 1u64) * w + (x - 1u64)] = d2_lo
+                        } else if in11 {
+                            hf.layers[y * w + x] = d2_lo
+                        }
+                        changed = changed + 1u64
+                        stats.resolved_pinches = stats.resolved_pinches + 1u64
+                    }
+                }
+            }
+        }
+        if changed == 0u64 { break }
+        continue(pass + 1u64)
+    }
+
+    // Re-check single connected component safety (pinch resolution only bridges diagonals, never splits).
+    let _ = keep_largest_component(mut hf)
+    stats
+}

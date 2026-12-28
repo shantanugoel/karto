@@ -1,0 +1,52 @@
+namespace app
+
+/// Built-in quick-jump location preset for the Studio map picker.
+@derive(Eq, Show)
+pub struct LocationPreset {
+    pub name: str
+    pub title: str
+    pub lat: f64
+    pub lon: f64
+    pub radius_m: f64
+    pub zoom: u32
+    pub demo_only: bool
+}
+
+pub fn default_presets() -> Vec<LocationPreset> {
+    [
+        LocationPreset { name: "Shibuya", title: "SHIBUYA", lat: 35.6595, lon: 139.7005, radius_m: 380.0, zoom: 15u32, demo_only: false },
+        LocationPreset { name: "NYC", title: "MIDTOWN NYC", lat: 40.7580, lon: -73.9855, radius_m: 420.0, zoom: 15u32, demo_only: false },
+        LocationPreset { name: "Paris", title: "PARIS", lat: 48.8584, lon: 2.2945, radius_m: 480.0, zoom: 15u32, demo_only: false },
+        LocationPreset { name: "Venice", title: "VENICE", lat: 45.4342, lon: 12.3388, radius_m: 400.0, zoom: 15u32, demo_only: false },
+        LocationPreset { name: "Barcelona", title: "EIXAMPLE", lat: 41.3917, lon: 2.1649, radius_m: 420.0, zoom: 15u32, demo_only: false },
+        LocationPreset { name: "SF", title: "SAN FRANCISCO", lat: 37.7897, lon: -122.4014, radius_m: 420.0, zoom: 15u32, demo_only: false },
+        LocationPreset { name: "Demo", title: "DEMO CITY", lat: 40.7580, lon: -73.9855, radius_m: 420.0, zoom: 15u32, demo_only: true },
+    ]
+}
+
+/// Converts a display name into a clean filesystem-safe STL filename stem.
+pub fn slugify_filename(raw: str) -> str {
+    let t = raw.trim()
+    let out = ""
+    let prev_dash = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            let low = b + 32u8
+            let s = std.text.from_utf8_slice([low]) catch { _ => "_" }
+            out.push(s)
+            prev_dash = false
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push(t[i..i + 1u64])
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0u64 {
+            out.push("_")
+            prev_dash = true
+        }
+    }
+    if out.len() > 0u64 && out.ends_with("_") {
+        let trimmed = out[0..out.len() - 1u64].clone()
+        return if trimmed.len() == 0u64 { "map_plaque" } else { trimmed }
+    }
+    if out.len() == 0u64 { "map_plaque" } else { out }
+}

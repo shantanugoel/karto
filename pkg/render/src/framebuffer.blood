@@ -1,0 +1,153 @@
+namespace render
+
+/// Pure-Blood RGBA8 + f32 Z-buffer software framebuffer.
+pub struct Framebuffer {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+    pub depth: Vec<f32>
+}
+
+pub fn Framebuffer.new(width: u64, height: u64) -> Framebuffer {
+    let n = width * height
+    Framebuffer {
+        width
+        height
+        rgba: Vec.filled<u8>(n * 4u64, 0u8)
+        depth: Vec.filled<f32>(n, 1e30f32)
+    }
+}
+
+pub fn Framebuffer.clear(mut fb: Framebuffer, r: u8, g: u8, b: u8, a: u8) {
+    let n = fb.width * fb.height
+    for i in 0u64..n {
+        let p = i * 4u64
+        fb.rgba[p] = r
+        fb.rgba[p + 1u64] = g
+        fb.rgba[p + 2u64] = b
+        fb.rgba[p + 3u64] = a
+        fb.depth[i] = 1e30f32
+    }
+}
+
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) {
+    if x < 0 || y < 0 || x.to_u64() >= fb.width || y.to_u64() >= fb.height { return }
+    let p = (y.to_u64() * fb.width + x.to_u64()) * 4u64
+    fb.rgba[p] = r
+    fb.rgba[p + 1u64] = g
+    fb.rgba[p + 2u64] = b
+    fb.rgba[p + 3u64] = a
+}
+
+pub fn Framebuffer.blend_pixel(mut fb: Framebuffer, x: i64, y: i64, r: u8, g: u8, b: u8, alpha: f32) {
+    if x < 0 || y < 0 || x.to_u64() >= fb.width || y.to_u64() >= fb.height { return }
+    let a = std.f32.clamp(alpha, 0.0, 1.0)
+    let inv = 1.0 - a
+    let p = (y.to_u64() * fb.width + x.to_u64()) * 4u64
+    fb.rgba[p] = std.f32.clamp(fb.rgba[p].to_f32() * inv + r.to_f32() * a, 0.0, 255.0).to_u8()
+    fb.rgba[p + 1u64] = std.f32.clamp(fb.rgba[p + 1u64].to_f32() * inv + g.to_f32() * a, 0.0, 255.0).to_u8()
+    fb.rgba[p + 2u64] = std.f32.clamp(fb.rgba[p + 2u64].to_f32() * inv + b.to_f32() * a, 0.0, 255.0).to_u8()
+    fb.rgba[p + 3u64] = 255u8
+}
+
+pub fn Framebuffer.draw_line_2d(mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8, alpha: f32) {
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { -(y1 - y0) } else { -(y0 - y1) }
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    let cx = x0
+    let cy = y0
+    let max_steps = dx + (-dy) + 4
+    let step: i64 = 0
+    while step < max_steps {
+        fb.blend_pixel(cx, cy, r, g, b, alpha)
+        if cx == x1 && cy == y1 { break }
+        let e2 = err * 2
+        if e2 >= dy {
+            err = err + dy
+            cx = cx + sx
+        }
+        if e2 <= dx {
+            err = err + dx
+            cy = cy + sy
+        }
+        step = step + 1
+    }
+}
+
+pub fn Framebuffer.draw_thick_line_2d(mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8, alpha: f32) {
+    fb.draw_line_2d(x0, y0, x1, y1, r, g, b, alpha)
+    fb.draw_line_2d(x0 + 1, y0, x1 + 1, y1, r, g, b, alpha * 0.75)
+    fb.draw_line_2d(x0, y0 + 1, x1, y1 + 1, r, g, b, alpha * 0.75)
+}
+
+pub fn Framebuffer.draw_rect_filled(mut fb: Framebuffer, x0: i64, y0: i64, w: i64, h: i64, r: u8, g: u8, b: u8, alpha: f32) {
+    let sx = std.num.max<i64>(0, x0)
+    let sy = std.num.max<i64>(0, y0)
+    let ex = std.num.min<i64>(fb.width.to_i64(), x0 + w)
+    let ey = std.num.min<i64>(fb.height.to_i64(), y0 + h)
+    for y in sy..ey {
+        for x in sx..ex {
+            fb.blend_pixel(x, y, r, g, b, alpha)
+        }
+    }
+}
+
+pub fn Framebuffer.draw_rect_outline(mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8, alpha: f32) {
+    fb.draw_thick_line_2d(x0, y0, x1, y0, r, g, b, alpha)
+    fb.draw_thick_line_2d(x1, y0, x1, y1, r, g, b, alpha)
+    fb.draw_thick_line_2d(x1, y1, x0, y1, r, g, b, alpha)
+    fb.draw_thick_line_2d(x0, y1, x0, y0, r, g, b, alpha)
+}
+
+pub fn Framebuffer.draw_circle_outline(mut fb: Framebuffer, cx: f32, cy: f32, rad: f32, r: u8, g: u8, b: u8, alpha: f32) {
+    let segs: i64 = 72
+    for i in 0..segs {
+        let a0 = (i.to_f32() / segs.to_f32()) * std.f32.TAU
+        let a1 = ((i + 1).to_f32() / segs.to_f32()) * std.f32.TAU
+        let x0 = std.f32.round(cx + std.f32.cos(a0) * rad).to_i64()
+        let y0 = std.f32.round(cy + std.f32.sin(a0) * rad).to_i64()
+        let x1 = std.f32.round(cx + std.f32.cos(a1) * rad).to_i64()
+        let y1 = std.f32.round(cy + std.f32.sin(a1) * rad).to_i64()
+        fb.draw_thick_line_2d(x0, y0, x1, y1, r, g, b, alpha)
+    }
+}
+
+pub fn Framebuffer.blit_tile_rgba(mut fb: Framebuffer, dst_x: i64, dst_y: i64, tile_rgba: [u8], tw: u64, th: u64) {
+    let fw = fb.width.to_i64()
+    let fh = fb.height.to_i64()
+    let t_w = tw.to_i64()
+    let t_h = th.to_i64()
+    for ty in 0..t_h {
+        let dy = dst_y + ty
+        if dy < 0 || dy >= fh { continue }
+        for tx in 0..t_w {
+            let dx = dst_x + tx
+            if dx < 0 || dx >= fw { continue }
+            let sp = (ty.to_u64() * tw + tx.to_u64()) * 4u64
+            let dp = (dy.to_u64() * fb.width + dx.to_u64()) * 4u64
+            if sp + 3u64 < tile_rgba.len() {
+                fb.rgba[dp] = tile_rgba[sp]
+                fb.rgba[dp + 1u64] = tile_rgba[sp + 1u64]
+                fb.rgba[dp + 2u64] = tile_rgba[sp + 2u64]
+                fb.rgba[dp + 3u64] = 255u8
+            }
+        }
+    }
+}
+
+/// Encodes `fb` as a binary P6 PPM image for zero-dependency headless preview export.
+pub fn encode_ppm(fb: Framebuffer) -> Vec<u8> {
+    let header = "P6\n${fb.width} ${fb.height}\n255\n"
+    let n = fb.width * fb.height
+    let out = std.bytes.Bytes.with_capacity(header.len() + n * 3u64)
+    out.push_str(header)
+    for i in 0u64..n {
+        let p = i * 4u64
+        out.push_byte(fb.rgba[p])
+        out.push_byte(fb.rgba[p + 1u64])
+        out.push_byte(fb.rgba[p + 2u64])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

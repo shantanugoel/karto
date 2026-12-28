@@ -1,0 +1,332 @@
+namespace mapdata
+
+/// Raw HTTP response returned by `service MapHttp`.
+pub struct HttpResponse {
+    pub status: u64
+    pub body: Vec<u8>
+}
+
+/// Typed errors produced by geocoding, map fetching, tile decoding, and caching.
+@derive(Eq, Show)
+pub enum MapIoError {
+    Network { msg: str }
+    HttpStatus { status: u64, msg: str }
+    RateLimited { msg: str }
+    NotFound { msg: str }
+    CacheIo { msg: str }
+    DecodeError { msg: str }
+    OfflineMiss { msg: str }
+}
+
+/// Options controlling cache reuse and network timeouts for map fetches.
+@derive(Copy, Eq, Show)
+pub struct FetchOpts {
+    pub use_cache: bool = true
+    pub refresh: bool = false
+    pub offline: bool = false
+    pub timeout_s: u64 = 25u64
+}
+
+pub fn FetchOpts.default() -> FetchOpts {
+    FetchOpts {}
+}
+
+pub const DEFAULT_USER_AGENT: str = "MapTo3D-Blood/0.1 (https://github.com/anomalyco/blood)"
+
+/// Effect interface for outbound HTTP requests. Live layer uses system `curl`; tests use `MapHttp.Stub`.
+pub shareable service MapHttp {
+    fn get_bytes(url: str, user_agent: str, timeout_s: u64) -> HttpResponse fails { MapIoError }
+    fn post_form_bytes(url: str, body: str, user_agent: str, timeout_s: u64) -> HttpResponse fails { MapIoError }
+}
+
+/// Effect interface for cached API responses and map tiles.
+pub shareable service MapCache {
+    fn read(key: str, max_age_s: u64, allow_stale: bool) -> Option<Vec<u8>>
+    fn write(key: str, data: [u8])
+}
+
+/// Pure FNV-1a 64-bit hash encoded as 16 lowercase hex characters for safe cache filenames.
+@overflow(wrap)
+pub fn hash_key_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * prime
+    }
+    let hex_digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60u64
+    loop {
+        let nib = (h >> shift) & 0xFu64
+        out.push(hex_digits[nib..nib + 1u64])
+        if shift == 0u64 { break }
+        shift = shift - 4u64
+    }
+    out
+}
+
+/// Resolves default disk cache directory (`$XDG_CACHE_HOME/mapto3d` or `$HOME/.cache/mapto3d`).
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if xdg.len() > 0 { return std.path.join(xdg, "mapto3d") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.len() > 0 { return std.path.join(home, ".cache/mapto3d") }
+    }
+    ".mapto3d-cache"
+}
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000_000
+}
+
+priv fn safe_cache_rel(key: str) -> str {
+    let out = ""
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 47u8 {
+            out.push(key[i..i + 1u64])
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+priv fn run_curl(args: Vec<str>, out_path: str, timeout_s: u64) -> HttpResponse needs { std.sys.Fs, std.sys.Process } fails { MapIoError } {
+    let cmd = std.sys.command("curl")
+    cmd.args = args.clone()
+    cmd.timeout_ns = (timeout_s + 5u64) * 1_000_000_000u64
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail MapIoError.Network { msg: "curl I/O error or timeout" }
+        std.sys.Nonzero { .. } => fail MapIoError.Network { msg: "curl exited non-zero" }
+    }
+    let code_s = output.stdout.trim()
+    let status = std.num.parse_u64(code_s) catch { _ => 0u64 }
+    let body = std.sys.Fs.read(out_path) catch { e =>
+        fail MapIoError.Network { msg: "could not read curl output: $e" }
+    }
+    HttpResponse { status, body: move body }
+}
+
+priv fn cleanup_file(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { _ => () }
+}
+
+/// Live `MapHttp` implementation using system `curl` with argv (no shell), `--compressed`, and temp files.
+/// Temp files preserve raw binary bodies (such as PNG map tiles) and handle arbitrarily large Overpass queries.
+pub layer MapHttp.Curl: MapHttp needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn get_bytes(url: str, user_agent: str, timeout_s: u64) -> HttpResponse fails { MapIoError } {
+        let ts = std.sys.Clock.now()
+        let out_path = "/tmp/mapto3d_get_${ts}_${hash_key_hex(url)}.bin"
+        defer cleanup_file(out_path)
+        let args: Vec<str> = [
+            "-sS",
+            "--compressed",
+            "-L",
+            "--max-time",
+            "$timeout_s",
+            "-A",
+            user_agent.clone(),
+            "-o",
+            out_path.clone(),
+            "-w",
+            "%{http_code}",
+            url.clone(),
+        ]
+        run_curl(args, out_path, timeout_s)?
+    }
+
+    fn post_form_bytes(url: str, body: str, user_agent: str, timeout_s: u64) -> HttpResponse fails { MapIoError } {
+        let ts = std.sys.Clock.now()
+        let tag = hash_key_hex(body)
+        let req_path = "/tmp/mapto3d_req_${ts}_${tag}.txt"
+        let out_path = "/tmp/mapto3d_post_${ts}_${tag}.bin"
+        std.sys.Fs.write(req_path, std.bytes.of_str(body)) catch { e =>
+            fail MapIoError.Network { msg: "could not write curl request body: $e" }
+        }
+        defer cleanup_file(req_path)
+        defer cleanup_file(out_path)
+        let args: Vec<str> = [
+            "-sS",
+            "--compressed",
+            "-L",
+            "--max-time",
+            "$timeout_s",
+            "-A",
+            user_agent.clone(),
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/x-www-form-urlencoded",
+            "--data-binary",
+            "@$req_path",
+            "-o",
+            out_path.clone(),
+            "-w",
+            "%{http_code}",
+            url.clone(),
+        ]
+        run_curl(args, out_path, timeout_s)?
+    }
+}
+
+/// Live disk-backed `MapCache` storing raw blobs under `cache_dir` with POSIX mtime TTL checks.
+pub layer MapCache.Disk(cache_dir: str): MapCache needs { std.sys.Fs, std.sys.Clock } {
+    fn read(key: str, max_age_s: u64, allow_stale: bool) -> Option<Vec<u8>> {
+        let path = std.path.join(cache_dir, safe_cache_rel(key))
+        let st = std.sys.Fs.stat(path) catch { _ => return .None }
+        if !allow_stale && max_age_s > 0u64 {
+            let now_s = now_unix_s()
+            let mtime_s = st.modified.ns / 1_000_000_000
+            if now_s > mtime_s && (now_s - mtime_s).to_u64() > max_age_s {
+                return .None
+            }
+        }
+        let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+        .Some(move bytes)
+    }
+
+    fn write(key: str, data: [u8]) {
+        let path = std.path.join(cache_dir, safe_cache_rel(key))
+        let parent = try { std.path.parent(path)? } catch { _ => "" }
+        if parent.len() > 0u64 {
+            std.sys.Fs.make_dir_all(parent) catch { _ => return }
+        }
+        std.sys.Fs.write(path, data.to_vec()) catch { _ => () }
+    }
+}
+
+/// In-memory no-op cache layer.
+pub layer MapCache.Noop: MapCache {
+    fn read(_key: str, _max_age_s: u64, _allow_stale: bool) -> Option<Vec<u8>> { .None }
+    fn write(_key: str, _data: [u8]) {}
+}
+
+/// Shared state for in-memory `MapCache.Mem` (for deterministic tests and Studio RAM reuse).
+pub struct MemCacheState {
+    entries: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>
+}
+
+pub fn MemCacheState.new() -> MemCacheState {
+    MemCacheState { entries: std.sync.Shared.new_mutex<Map<str, Vec<u8>>>(Map.new<str, Vec<u8>>()) }
+}
+
+/// Releases `MemCacheState`'s linear backing handle.
+pub fn MemCacheState.close(move s: MemCacheState) {
+    let _ = std.sync.Shared.release_mutex(move s.entries)
+}
+
+pub layer MapCache.Mem(state: MemCacheState): MapCache {
+    fn read(key: str, _max_age_s: u64, _allow_stale: bool) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(state.entries, { m =>
+            if m.get_view(key) is .Some(v) {
+                .Some(v.to_owned())
+            } else {
+                .None
+            }
+        })
+    }
+
+    fn write(key: str, data: [u8]) {
+        std.sync.Shared.with_mutex(state.entries, { mut m =>
+            m.insert(key.clone(), data.to_vec())
+        })
+    }
+}
+
+/// Stub HTTP reply entry matching a URL prefix.
+pub struct StubReply {
+    pub url_contains: str
+    pub status: u64
+    pub body: Vec<u8>
+}
+
+/// Mutable state for offline `MapHttp.Stub` tests.
+pub struct StubHttpState {
+    pub replies: std.sync.Shared<std.sync.Mutex<Vec<StubReply>>>
+    pub call_count: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+pub fn StubHttpState.new() -> StubHttpState {
+    StubHttpState {
+        replies: std.sync.Shared.new_mutex<Vec<StubReply>>([])
+        call_count: std.sync.Shared.new_mutex<u64>(0u64)
+    }
+}
+
+/// Releases `StubHttpState`'s linear backing handles.
+pub fn StubHttpState.close(move s: StubHttpState) {
+    let _ = std.sync.Shared.release_mutex(move s.replies)
+    let _ = std.sync.Shared.release_mutex(move s.call_count)
+}
+
+pub fn StubHttpState.on(st: StubHttpState, url_contains: str, status: u64, body: [u8]) {
+    std.sync.Shared.with_mutex(st.replies, { mut rs =>
+        rs.push(StubReply { url_contains: url_contains.clone(), status, body: body.to_vec() })
+    })
+}
+
+pub fn StubHttpState.calls(st: StubHttpState) -> u64 {
+    std.sync.Shared.with_mutex(st.call_count, { c => c })
+}
+
+priv fn match_stub(st: StubHttpState, url: str) -> HttpResponse fails { MapIoError } {
+    std.sync.Shared.with_mutex(st.call_count, { mut c => c = c + 1u64 })
+    let found = std.sync.Shared.with_mutex(st.replies, { rs =>
+        let res: Option<HttpResponse> = .None
+        for r in rs {
+            if url.contains(r.url_contains) {
+                res = .Some(HttpResponse { status: r.status, body: r.body.clone() })
+                break
+            }
+        }
+        move res
+    })
+    match move found {
+        .Some(resp) => move resp
+        .None => fail MapIoError.NotFound { msg: "no stub reply for $url" }
+    }
+}
+
+pub layer MapHttp.Stub(state: StubHttpState): MapHttp {
+    fn get_bytes(url: str, _user_agent: str, _timeout_s: u64) -> HttpResponse fails { MapIoError } {
+        match_stub(state, url)?
+    }
+
+    fn post_form_bytes(url: str, _body: str, _user_agent: str, _timeout_s: u64) -> HttpResponse fails { MapIoError } {
+        match_stub(state, url)?
+    }
+}
+
+/// Percent-encodes a query string for URL parameters.
+pub fn url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+            || b == 126u8 {
+            out.push(s[i..i + 1u64])
+        } else {
+            let hi = ((b >> 4u8) & 0xFu8).to_u64()
+            let lo = (b & 0xFu8).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}

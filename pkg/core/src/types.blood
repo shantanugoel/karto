@@ -1,0 +1,348 @@
+namespace core
+
+/// Typed error returned by pure core operations (parsing, validation, STL decoding).
+@derive(Eq, Show)
+pub enum CoreError {
+    MalformedJson { msg: str }
+    InvalidConfig { msg: str }
+    EmptyMapData { msg: str }
+    MalformedStl { msg: str }
+    InvalidGeometry { msg: str }
+}
+
+/// Geographic coordinate in WGS84 decimal degrees.
+@derive(Copy, Eq, Show)
+pub struct GeoCoord {
+    pub lat: f64
+    pub lon: f64
+}
+
+pub fn GeoCoord.new(lat: f64, lon: f64) -> GeoCoord {
+    GeoCoord { lat, lon }
+}
+
+/// Axis-aligned WGS84 bounding box.
+@derive(Copy, Eq, Show)
+pub struct GeoBBox {
+    pub south: f64
+    pub west: f64
+    pub north: f64
+    pub east: f64
+}
+
+/// Plaque silhouette shape.
+@derive(Copy, Eq, Show)
+pub enum PlaqueShape {
+    Rect
+    Rounded
+    Circle
+}
+
+pub fn PlaqueShape.label(s: PlaqueShape) -> str {
+    match s {
+        .Rect => "Rect"
+        .Rounded => "Rounded"
+        .Circle => "Circle"
+    }
+}
+
+pub fn PlaqueShape.from_name(name: str) -> Option<PlaqueShape> {
+    let low = name.trim()
+    if low == "rect" || low == "rectangle" || low == "square" || low == "Rect" {
+        .Some(.Rect)
+    } else if low == "rounded" || low == "round" || low == "Rounded" {
+        .Some(.Rounded)
+    } else if low == "circle" || low == "circular" || low == "Circle" {
+        .Some(.Circle)
+    } else {
+        .None
+    }
+}
+
+/// Semantic map feature class stored per grid cell.
+@derive(Copy, Eq, Show)
+pub enum FeatureKind {
+    Empty
+    Water
+    Land
+    Park
+    RoadMinor
+    RoadMajor
+    Building
+    Frame
+    Label
+}
+
+pub fn FeatureKind.to_u8(k: FeatureKind) -> u8 {
+    match k {
+        .Empty => 0u8
+        .Water => 1u8
+        .Land => 2u8
+        .Park => 3u8
+        .RoadMinor => 4u8
+        .RoadMajor => 5u8
+        .Building => 6u8
+        .Frame => 7u8
+        .Label => 8u8
+    }
+}
+
+pub fn FeatureKind.from_u8(v: u8) -> FeatureKind {
+    match v {
+        1u8 => .Water
+        2u8 => .Land
+        3u8 => .Park
+        4u8 => .RoadMinor
+        5u8 => .RoadMajor
+        6u8 => .Building
+        7u8 => .Frame
+        8u8 => .Label
+        _ => .Empty
+    }
+}
+
+/// RGB triple for filament-swap previews and 3D shading.
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub fn Rgb.new(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb { r, g, b }
+}
+
+/// Filament color palettes aligned with Z elevation bands.
+@derive(Copy, Eq, Show)
+pub enum ColorTheme {
+    ClassicCarto
+    NordicMinimal
+    Topographic
+    Monochrome
+}
+
+pub fn ColorTheme.label(t: ColorTheme) -> str {
+    match t {
+        .ClassicCarto => "Carto"
+        .NordicMinimal => "Nordic"
+        .Topographic => "Topo"
+        .Monochrome => "Mono"
+    }
+}
+
+pub fn ColorTheme.from_name(name: str) -> Option<ColorTheme> {
+    let low = name.trim()
+    if low == "carto" || low == "classic" || low == "ClassicCarto" {
+        .Some(.ClassicCarto)
+    } else if low == "nordic" || low == "minimal" || low == "NordicMinimal" {
+        .Some(.NordicMinimal)
+    } else if low == "topo" || low == "topographic" || low == "Topographic" {
+        .Some(.Topographic)
+    } else if low == "mono" || low == "monochrome" || low == "Monochrome" {
+        .Some(.Monochrome)
+    } else {
+        .None
+    }
+}
+
+/// Palette colors for (water, land, park, road, building, frame/label).
+pub fn ColorTheme.band_colors(t: ColorTheme) -> (Rgb, Rgb, Rgb, Rgb, Rgb, Rgb) {
+    match t {
+        .ClassicCarto => (
+            Rgb.new(36u8, 84u8, 128u8),
+            Rgb.new(238u8, 232u8, 218u8),
+            Rgb.new(124u8, 166u8, 118u8),
+            Rgb.new(66u8, 72u8, 82u8),
+            Rgb.new(196u8, 108u8, 78u8),
+            Rgb.new(44u8, 48u8, 56u8),
+        )
+        .NordicMinimal => (
+            Rgb.new(58u8, 92u8, 112u8),
+            Rgb.new(242u8, 240u8, 234u8),
+            Rgb.new(104u8, 134u8, 116u8),
+            Rgb.new(56u8, 60u8, 68u8),
+            Rgb.new(198u8, 174u8, 140u8),
+            Rgb.new(38u8, 42u8, 48u8),
+        )
+        .Topographic => (
+            Rgb.new(28u8, 102u8, 108u8),
+            Rgb.new(232u8, 222u8, 196u8),
+            Rgb.new(86u8, 132u8, 84u8),
+            Rgb.new(108u8, 100u8, 92u8),
+            Rgb.new(192u8, 142u8, 68u8),
+            Rgb.new(62u8, 52u8, 44u8),
+        )
+        .Monochrome => (
+            Rgb.new(46u8, 48u8, 52u8),
+            Rgb.new(212u8, 214u8, 218u8),
+            Rgb.new(152u8, 156u8, 162u8),
+            Rgb.new(78u8, 82u8, 88u8),
+            Rgb.new(242u8, 242u8, 244u8),
+            Rgb.new(32u8, 34u8, 38u8),
+        )
+    }
+}
+
+/// FDM printer constraints used during rasterization, DFM sanitization, and verification.
+@derive(Copy, Eq, Show)
+pub struct PrinterProfile {
+    pub nozzle_mm: f64 = 0.4
+    pub layer_height_mm: f64 = 0.2
+    pub min_feature_mm: f64 = 0.8
+    pub min_base_mm: f64 = 1.2
+    pub min_relief_layers: u16 = 2u16
+    pub bed_max_mm: f64 = 220.0
+    pub max_aspect_ratio: f64 = 6.0
+}
+
+pub fn PrinterProfile.default() -> PrinterProfile {
+    PrinterProfile {}
+}
+
+pub fn PrinterProfile.for_nozzle(nozzle_mm: f64, layer_height_mm: f64) -> PrinterProfile {
+    let nz = if std.f64.is_finite(nozzle_mm) && nozzle_mm >= 0.15 { nozzle_mm } else { 0.4 }
+    let lh = if std.f64.is_finite(layer_height_mm) && layer_height_mm >= 0.05 { layer_height_mm } else { 0.2 }
+    let min_feat = std.f64.max(nz * 2.0, 0.5)
+    let min_base = std.f64.max(lh * 6.0, 1.0)
+    PrinterProfile {
+        nozzle_mm: nz
+        layer_height_mm: lh
+        min_feature_mm: min_feat
+        min_base_mm: min_base
+        min_relief_layers: 2u16
+        bed_max_mm: 220.0
+        max_aspect_ratio: 6.0
+    }
+}
+
+/// Full configuration for building a printable map plaque.
+@derive(Eq, Show)
+pub struct BuildConfig {
+    pub center: GeoCoord = GeoCoord { lat: 35.6595, lon: 139.7005 }
+    pub radius_m: f64 = 400.0
+    pub size_mm: f64 = 120.0
+    pub cell_mm: f64 = 0.35
+    pub shape: PlaqueShape = .Rounded
+    pub frame_width_mm: f64 = 3.2
+    pub frame_extra_mm: f64 = 0.8
+    pub building_scale: f64 = 1.0
+    pub max_height_mm: f64 = 14.0
+    pub title: str = ""
+    pub profile: PrinterProfile = PrinterProfile {}
+    pub theme: ColorTheme = .ClassicCarto
+}
+
+pub fn BuildConfig.validate(cfg: BuildConfig) fails { CoreError } {
+    if !std.f64.is_finite(cfg.center.lat) || cfg.center.lat < -85.0 || cfg.center.lat > 85.0 {
+        fail CoreError.InvalidConfig { msg: "latitude must be between -85 and 85" }
+    }
+    if !std.f64.is_finite(cfg.center.lon) || cfg.center.lon < -180.0 || cfg.center.lon > 180.0 {
+        fail CoreError.InvalidConfig { msg: "longitude must be between -180 and 180" }
+    }
+    if !std.f64.is_finite(cfg.radius_m) || cfg.radius_m < 25.0 || cfg.radius_m > 25000.0 {
+        fail CoreError.InvalidConfig { msg: "radius_m must be between 25 and 25000" }
+    }
+    if !std.f64.is_finite(cfg.size_mm) || cfg.size_mm < 30.0 || cfg.size_mm > 400.0 {
+        fail CoreError.InvalidConfig { msg: "size_mm must be between 30 and 400" }
+    }
+    if !std.f64.is_finite(cfg.profile.layer_height_mm) || cfg.profile.layer_height_mm < 0.05 || cfg.profile.layer_height_mm > 1.0 {
+        fail CoreError.InvalidConfig { msg: "layer_height_mm must be between 0.05 and 1.0" }
+    }
+    if !std.f64.is_finite(cfg.profile.nozzle_mm) || cfg.profile.nozzle_mm < 0.15 || cfg.profile.nozzle_mm > 2.0 {
+        fail CoreError.InvalidConfig { msg: "nozzle_mm must be between 0.15 and 2.0" }
+    }
+    if !std.f64.is_finite(cfg.max_height_mm) || cfg.max_height_mm < 4.0 || cfg.max_height_mm > 120.0 {
+        fail CoreError.InvalidConfig { msg: "max_height_mm must be between 4 and 120" }
+    }
+}
+
+/// One contiguous Z elevation band corresponding to a single filament color.
+@derive(Eq, Show)
+pub struct SwapBand {
+    pub name: str
+    pub start_layer: u16
+    pub end_layer: u16
+    pub start_z_mm: f64
+    pub end_z_mm: f64
+    pub rgb: Rgb
+}
+
+/// Complete filament layer-swap schedule for multi-color FDM printing.
+@derive(Eq, Show)
+pub struct LayerSwapPlan {
+    pub layer_height_mm: f64
+    pub total_layers: u16
+    pub bands: Vec<SwapBand>
+}
+
+/// Looks up the filament RGB color active at world elevation `z_mm`.
+pub fn LayerSwapPlan.color_at_z(plan: LayerSwapPlan, z_mm: f64) -> Rgb {
+    if plan.bands.len() == 0 {
+        return Rgb.new(210u8, 210u8, 210u8)
+    }
+    let layer_f = if plan.layer_height_mm > 0.0 { z_mm / plan.layer_height_mm } else { 0.0 }
+    let layer_i = std.f64.max(1.0, std.f64.round(layer_f)).to_u64()
+    for i in 0..plan.bands.len() {
+        let b = plan.bands[i]
+        if layer_i <= b.end_layer.to_u64() {
+            return b.rgb
+        }
+    }
+    plan.bands[plan.bands.len() - 1].rgb
+}
+
+/// Looks up the band index (or last band) active at 1-indexed `layer`.
+pub fn LayerSwapPlan.band_at_layer(plan: LayerSwapPlan, layer: u16) -> Option<view SwapBand> {
+    if plan.bands.len() == 0 { return .None }
+    for i in 0..plan.bands.len() {
+        if layer <= plan.bands[i].end_layer {
+            return plan.bands.get_view(i)
+        }
+    }
+    plan.bands.get_view(plan.bands.len() - 1)
+}
+
+/// Nominatim place search result.
+@derive(Eq, Show)
+pub struct GeoSearchResult {
+    pub display_name: str
+    pub short_name: str
+    pub coord: GeoCoord
+}
+
+/// Format a floating-point number with `decimals` digits after the decimal point.
+pub fn fmt_fixed(v: f64, decimals: u64) -> str {
+    if !std.f64.is_finite(v) { return "0.0" }
+    let neg = v < 0.0
+    let av = std.f64.abs(v)
+    let scale = loop (k: u64 = 0, acc: f64 = 1.0) {
+        if k >= decimals { break acc }
+        continue(k + 1, acc * 10.0)
+    }
+    let rounded = std.f64.round(av * scale).to_u64()
+    let scale_u = scale.to_u64()
+    let whole = if scale_u > 0 { rounded / scale_u } else { rounded }
+    let frac = if scale_u > 0 { rounded % scale_u } else { 0u64 }
+    let out = if neg && rounded > 0 { "-$whole" } else { "$whole" }
+    if decimals == 0 { return out }
+    out.push(".")
+    let frac_s = "$frac"
+    let pad = if decimals > frac_s.len() { decimals - frac_s.len() } else { 0u64 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(frac_s)
+    out
+}
+
+/// Format a swap plan into a concise slicer-ready text guide.
+pub fn LayerSwapPlan.format_guide(plan: LayerSwapPlan) -> str {
+    let out = "Filament Layer-Swap Schedule (layer height ${fmt_fixed(plan.layer_height_mm, 2)} mm, ${plan.total_layers} layers)\n"
+    for i in 0..plan.bands.len() {
+        let b = plan.bands[i]
+        let prefix = if i == 0 { "  Start " } else { "  Swap  " }
+        out.push("${prefix}at layer ${b.start_layer} (${fmt_fixed(b.start_z_mm, 2)} mm) -> ${b.name} [RGB ${b.rgb.r},${b.rgb.g},${b.rgb.b}] (layers ${b.start_layer}-${b.end_layer})\n")
+    }
+    out
+}

@@ -1,0 +1,398 @@
+namespace core
+
+/// A single line segment in normalized glyph cell coordinates `[0..5] x [0..7]` (`y=0` is bottom).
+@derive(Copy, Eq, Show)
+pub struct StrokeSeg {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+/// Positioned stroke segments in millimeter coordinates ready for capsule rasterization.
+pub struct TextLayout {
+    pub segments: Vec<StrokeSeg>
+    pub width_mm: f64
+    pub height_mm: f64
+    pub stroke_mm: f64
+    pub truncated: bool
+}
+
+priv fn seg(x0: f64, y0: f64, x1: f64, y1: f64) -> StrokeSeg {
+    StrokeSeg { x0, y0, x1, y1 }
+}
+
+/// Returns geometric vector strokes for ASCII uppercase glyphs in `[0..5] x [0..7]`.
+priv fn glyph_strokes(ch: u8) -> Vec<StrokeSeg> {
+    let out: Vec<StrokeSeg> = []
+    match ch {
+        65u8 => { // A
+            out.push(seg(0.0, 0.0, 2.5, 7.0))
+            out.push(seg(2.5, 7.0, 5.0, 0.0))
+            out.push(seg(1.0, 2.8, 4.0, 2.8))
+        }
+        66u8 => { // B
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 4.8, 5.8))
+            out.push(seg(4.8, 5.8, 4.8, 4.6))
+            out.push(seg(4.8, 4.6, 3.8, 3.6))
+            out.push(seg(0.0, 3.6, 3.8, 3.6))
+            out.push(seg(3.8, 3.6, 5.0, 2.6))
+            out.push(seg(5.0, 2.6, 5.0, 1.0))
+            out.push(seg(5.0, 1.0, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 0.0, 0.0))
+        }
+        67u8 => { // C
+            out.push(seg(5.0, 5.8, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 1.2, 7.0))
+            out.push(seg(1.2, 7.0, 0.0, 5.8))
+            out.push(seg(0.0, 5.8, 0.0, 1.2))
+            out.push(seg(0.0, 1.2, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 5.0, 1.2))
+        }
+        68u8 => { // D
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 3.4, 7.0))
+            out.push(seg(3.4, 7.0, 5.0, 5.2))
+            out.push(seg(5.0, 5.2, 5.0, 1.8))
+            out.push(seg(5.0, 1.8, 3.4, 0.0))
+            out.push(seg(3.4, 0.0, 0.0, 0.0))
+        }
+        69u8 => { // E
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 4.8, 7.0))
+            out.push(seg(0.0, 3.6, 3.8, 3.6))
+            out.push(seg(0.0, 0.0, 4.8, 0.0))
+        }
+        70u8 => { // F
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 4.8, 7.0))
+            out.push(seg(0.0, 3.6, 3.8, 3.6))
+        }
+        71u8 => { // G
+            out.push(seg(5.0, 5.8, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 1.2, 7.0))
+            out.push(seg(1.2, 7.0, 0.0, 5.8))
+            out.push(seg(0.0, 5.8, 0.0, 1.2))
+            out.push(seg(0.0, 1.2, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 5.0, 3.4))
+            out.push(seg(5.0, 3.4, 2.6, 3.4))
+        }
+        72u8 => { // H
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(5.0, 0.0, 5.0, 7.0))
+            out.push(seg(0.0, 3.6, 5.0, 3.6))
+        }
+        73u8 => { // I
+            out.push(seg(1.0, 7.0, 4.0, 7.0))
+            out.push(seg(2.5, 0.0, 2.5, 7.0))
+            out.push(seg(1.0, 0.0, 4.0, 0.0))
+        }
+        74u8 => { // J
+            out.push(seg(1.5, 7.0, 4.8, 7.0))
+            out.push(seg(4.2, 7.0, 4.2, 1.4))
+            out.push(seg(4.2, 1.4, 3.0, 0.0))
+            out.push(seg(3.0, 0.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 0.2, 1.4))
+        }
+        75u8 => { // K
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(5.0, 7.0, 0.2, 3.2))
+            out.push(seg(1.2, 4.0, 5.0, 0.0))
+        }
+        76u8 => { // L
+            out.push(seg(0.0, 7.0, 0.0, 0.0))
+            out.push(seg(0.0, 0.0, 4.8, 0.0))
+        }
+        77u8 => { // M
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 2.5, 3.0))
+            out.push(seg(2.5, 3.0, 5.0, 7.0))
+            out.push(seg(5.0, 7.0, 5.0, 0.0))
+        }
+        78u8 => { // N
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 5.0, 0.0))
+            out.push(seg(5.0, 0.0, 5.0, 7.0))
+        }
+        79u8 => { // O
+            out.push(seg(1.2, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 5.0, 5.8))
+            out.push(seg(5.0, 5.8, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 0.0, 1.2))
+            out.push(seg(0.0, 1.2, 0.0, 5.8))
+            out.push(seg(0.0, 5.8, 1.2, 7.0))
+        }
+        80u8 => { // P
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 5.0, 5.8))
+            out.push(seg(5.0, 5.8, 5.0, 4.4))
+            out.push(seg(5.0, 4.4, 3.8, 3.4))
+            out.push(seg(3.8, 3.4, 0.0, 3.4))
+        }
+        81u8 => { // Q
+            out.push(seg(1.2, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 5.0, 5.8))
+            out.push(seg(5.0, 5.8, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 0.0, 1.2))
+            out.push(seg(0.0, 1.2, 0.0, 5.8))
+            out.push(seg(0.0, 5.8, 1.2, 7.0))
+            out.push(seg(3.0, 1.8, 5.2, -0.2))
+        }
+        82u8 => { // R
+            out.push(seg(0.0, 0.0, 0.0, 7.0))
+            out.push(seg(0.0, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 5.0, 5.8))
+            out.push(seg(5.0, 5.8, 5.0, 4.4))
+            out.push(seg(5.0, 4.4, 3.8, 3.4))
+            out.push(seg(3.8, 3.4, 0.0, 3.4))
+            out.push(seg(2.4, 3.4, 5.0, 0.0))
+        }
+        83u8 => { // S
+            out.push(seg(4.8, 5.8, 3.6, 7.0))
+            out.push(seg(3.6, 7.0, 1.2, 7.0))
+            out.push(seg(1.2, 7.0, 0.0, 5.8))
+            out.push(seg(0.0, 5.8, 0.0, 4.6))
+            out.push(seg(0.0, 4.6, 1.2, 3.6))
+            out.push(seg(1.2, 3.6, 3.8, 3.4))
+            out.push(seg(3.8, 3.4, 5.0, 2.4))
+            out.push(seg(5.0, 2.4, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 0.0, 1.2))
+        }
+        84u8 => { // T
+            out.push(seg(0.0, 7.0, 5.0, 7.0))
+            out.push(seg(2.5, 0.0, 2.5, 7.0))
+        }
+        85u8 => { // U
+            out.push(seg(0.0, 7.0, 0.0, 1.4))
+            out.push(seg(0.0, 1.4, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 5.0, 1.4))
+            out.push(seg(5.0, 1.4, 5.0, 7.0))
+        }
+        86u8 => { // V
+            out.push(seg(0.0, 7.0, 2.5, 0.0))
+            out.push(seg(2.5, 0.0, 5.0, 7.0))
+        }
+        87u8 => { // W
+            out.push(seg(0.0, 7.0, 1.0, 0.0))
+            out.push(seg(1.0, 0.0, 2.5, 4.0))
+            out.push(seg(2.5, 4.0, 4.0, 0.0))
+            out.push(seg(4.0, 0.0, 5.0, 7.0))
+        }
+        88u8 => { // X
+            out.push(seg(0.0, 7.0, 5.0, 0.0))
+            out.push(seg(0.0, 0.0, 5.0, 7.0))
+        }
+        89u8 => { // Y
+            out.push(seg(0.0, 7.0, 2.5, 3.6))
+            out.push(seg(5.0, 7.0, 2.5, 3.6))
+            out.push(seg(2.5, 3.6, 2.5, 0.0))
+        }
+        90u8 => { // Z
+            out.push(seg(0.0, 7.0, 5.0, 7.0))
+            out.push(seg(5.0, 7.0, 0.0, 0.0))
+            out.push(seg(0.0, 0.0, 5.0, 0.0))
+        }
+        48u8 => { // 0
+            out.push(seg(1.2, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 5.0, 5.8))
+            out.push(seg(5.0, 5.8, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 0.0, 1.2))
+            out.push(seg(0.0, 1.2, 0.0, 5.8))
+            out.push(seg(0.0, 5.8, 1.2, 7.0))
+            out.push(seg(0.8, 1.2, 4.2, 5.8))
+        }
+        49u8 => { // 1
+            out.push(seg(1.0, 5.4, 2.6, 7.0))
+            out.push(seg(2.6, 7.0, 2.6, 0.0))
+            out.push(seg(1.0, 0.0, 4.2, 0.0))
+        }
+        50u8 => { // 2
+            out.push(seg(0.2, 5.6, 1.4, 7.0))
+            out.push(seg(1.4, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 4.8, 5.6))
+            out.push(seg(4.8, 5.6, 4.8, 4.2))
+            out.push(seg(4.8, 4.2, 0.0, 0.0))
+            out.push(seg(0.0, 0.0, 5.0, 0.0))
+        }
+        51u8 => { // 3
+            out.push(seg(0.2, 5.8, 1.4, 7.0))
+            out.push(seg(1.4, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 4.8, 5.8))
+            out.push(seg(4.8, 5.8, 4.8, 4.6))
+            out.push(seg(4.8, 4.6, 3.4, 3.6))
+            out.push(seg(1.8, 3.6, 3.4, 3.6))
+            out.push(seg(3.4, 3.6, 5.0, 2.4))
+            out.push(seg(5.0, 2.4, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 0.2, 1.2))
+        }
+        52u8 => { // 4
+            out.push(seg(3.8, 0.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 0.0, 2.4))
+            out.push(seg(0.0, 2.4, 5.0, 2.4))
+        }
+        53u8 => { // 5
+            out.push(seg(4.8, 7.0, 0.2, 7.0))
+            out.push(seg(0.2, 7.0, 0.2, 3.8))
+            out.push(seg(0.2, 3.8, 3.6, 3.8))
+            out.push(seg(3.6, 3.8, 5.0, 2.6))
+            out.push(seg(5.0, 2.6, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 0.0, 1.2))
+        }
+        54u8 => { // 6
+            out.push(seg(4.6, 6.2, 3.4, 7.0))
+            out.push(seg(3.4, 7.0, 1.2, 7.0))
+            out.push(seg(1.2, 7.0, 0.0, 5.4))
+            out.push(seg(0.0, 5.4, 0.0, 1.2))
+            out.push(seg(0.0, 1.2, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 5.0, 2.6))
+            out.push(seg(5.0, 2.6, 3.8, 3.6))
+            out.push(seg(3.8, 3.6, 0.0, 3.6))
+        }
+        55u8 => { // 7
+            out.push(seg(0.0, 7.0, 5.0, 7.0))
+            out.push(seg(5.0, 7.0, 1.8, 0.0))
+        }
+        56u8 => { // 8
+            out.push(seg(1.2, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 4.8, 5.8))
+            out.push(seg(4.8, 5.8, 4.8, 4.6))
+            out.push(seg(4.8, 4.6, 3.8, 3.6))
+            out.push(seg(1.2, 3.6, 3.8, 3.6))
+            out.push(seg(1.2, 3.6, 0.2, 4.6))
+            out.push(seg(0.2, 4.6, 0.2, 5.8))
+            out.push(seg(0.2, 5.8, 1.2, 7.0))
+            out.push(seg(1.2, 3.6, 0.0, 2.4))
+            out.push(seg(0.0, 2.4, 0.0, 1.2))
+            out.push(seg(0.0, 1.2, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 5.0, 2.4))
+            out.push(seg(5.0, 2.4, 3.8, 3.6))
+        }
+        57u8 => { // 9
+            out.push(seg(5.0, 3.4, 1.2, 3.4))
+            out.push(seg(1.2, 3.4, 0.0, 4.6))
+            out.push(seg(0.0, 4.6, 0.0, 5.8))
+            out.push(seg(0.0, 5.8, 1.2, 7.0))
+            out.push(seg(1.2, 7.0, 3.8, 7.0))
+            out.push(seg(3.8, 7.0, 5.0, 5.8))
+            out.push(seg(5.0, 5.8, 5.0, 1.2))
+            out.push(seg(5.0, 1.2, 3.8, 0.0))
+            out.push(seg(3.8, 0.0, 1.2, 0.0))
+        }
+        45u8 => out.push(seg(0.8, 3.5, 4.2, 3.5)) // -
+        46u8 => out.push(seg(2.2, 0.0, 2.8, 0.6)) // .
+        44u8 => out.push(seg(2.8, 1.2, 1.8, -0.4)) // ,
+        47u8 => out.push(seg(0.5, 0.0, 4.5, 7.0)) // /
+        58u8 => { // :
+            out.push(seg(2.3, 4.8, 2.7, 5.2))
+            out.push(seg(2.3, 1.2, 2.7, 1.6))
+        }
+        39u8 => out.push(seg(2.5, 7.0, 2.0, 5.0)) // '
+        40u8 => { // (
+            out.push(seg(3.6, 7.0, 1.8, 5.0))
+            out.push(seg(1.8, 5.0, 1.8, 2.0))
+            out.push(seg(1.8, 2.0, 3.6, 0.0))
+        }
+        41u8 => { // )
+            out.push(seg(1.4, 7.0, 3.2, 5.0))
+            out.push(seg(3.2, 5.0, 3.2, 2.0))
+            out.push(seg(3.2, 2.0, 1.4, 0.0))
+        }
+        38u8 => { // &
+            out.push(seg(4.8, 0.0, 0.6, 5.4))
+            out.push(seg(0.6, 5.4, 1.6, 7.0))
+            out.push(seg(1.6, 7.0, 3.4, 7.0))
+            out.push(seg(3.4, 7.0, 4.0, 5.4))
+            out.push(seg(4.0, 5.4, 0.4, 2.0))
+            out.push(seg(0.4, 2.0, 1.2, 0.0))
+            out.push(seg(1.2, 0.0, 3.6, 0.0))
+            out.push(seg(3.6, 0.0, 5.0, 2.6))
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn upper_ascii(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+/// Lays out `text` centered inside `max_width_mm` x `max_height_mm` with stroke width `>= min_stroke_mm`.
+/// Returns `.None` if the title cannot fit legibly at printable stroke dimensions.
+pub fn layout_title(text: str, max_width_mm: f64, max_height_mm: f64, min_stroke_mm: f64) -> Option<TextLayout> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || max_width_mm < 10.0 || max_height_mm < 3.0 {
+        return .None
+    }
+    let stroke = std.f64.max(min_stroke_mm, 0.55)
+    let min_cell_h = std.f64.max(3.6, stroke * 4.5)
+    if max_height_mm < min_cell_h * 0.85 {
+        return .None
+    }
+    let desired_h = std.f64.min(max_height_mm, 6.2)
+    let pitch_ratio = 7.4 / 7.0
+    let max_chars_at_min = ((max_width_mm + min_cell_h * 0.34) / (min_cell_h * pitch_ratio)).floor().to_u64()
+    if max_chars_at_min == 0 {
+        return .None
+    }
+    let chars: Vec<u8> = []
+    for i in 0..trimmed.len() {
+        let ch = upper_ascii(trimmed.byte(i))
+        if ch == 32u8 || glyph_strokes(ch).len() > 0 {
+            chars.push(ch)
+        }
+    }
+    if chars.len() == 0 {
+        return .None
+    }
+    let truncated = chars.len() > max_chars_at_min
+    let use_len = if truncated { max_chars_at_min } else { chars.len() }
+    let width_units = (use_len.to_f64() - 1.0) * 7.4 + 5.0
+    let max_h_by_width = (max_width_mm / width_units) * 7.0
+    let cell_h = std.f64.min(desired_h, max_h_by_width)
+    let unit = cell_h / 7.0
+    let total_w = width_units * unit
+    let segs: Vec<StrokeSeg> = []
+    for i in 0..use_len {
+        let ch = chars[i]
+        let ox = i.to_f64() * 7.4 * unit
+        let gs = glyph_strokes(ch)
+        for s in gs {
+            segs.push(StrokeSeg {
+                x0: ox + s.x0 * unit
+                y0: s.y0 * unit
+                x1: ox + s.x1 * unit
+                y1: s.y1 * unit
+            })
+        }
+    }
+    .Some(TextLayout {
+        segments: move segs
+        width_mm: total_w
+        height_mm: cell_h
+        stroke_mm: stroke
+        truncated
+    })
+}

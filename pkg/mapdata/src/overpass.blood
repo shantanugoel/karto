@@ -1,0 +1,88 @@
+namespace mapdata
+
+pub const OVERPASS_TTL_S: u64 = 86400u64 // 24 hours
+
+/// Builds an Overpass QL query fetching buildings, highways, water/waterways, and parks inside `bbox`.
+pub fn build_overpass_query(bbox: core.GeoBBox) -> str {
+    let s = core.fmt_fixed(bbox.south, 6u64)
+    let w = core.fmt_fixed(bbox.west, 6u64)
+    let n = core.fmt_fixed(bbox.north, 6u64)
+    let e = core.fmt_fixed(bbox.east, 6u64)
+    let box_s = "$s,$w,$n,$e"
+    let q = "[out:json][timeout:25];("
+    q.push("way[\"building\"]($box_s);")
+    q.push("relation[\"building\"][\"type\"=\"multipolygon\"]($box_s);")
+    q.push("way[\"highway\"]($box_s);")
+    q.push("way[\"natural\"=\"water\"]($box_s);")
+    q.push("relation[\"natural\"=\"water\"][\"type\"=\"multipolygon\"]($box_s);")
+    q.push("way[\"waterway\"~\"river|canal|stream|riverbank\"]($box_s);")
+    q.push("way[\"landuse\"~\"reservoir|basin|forest|grass|meadow|recreation_ground\"]($box_s);")
+    q.push("way[\"leisure\"~\"park|garden|nature_reserve\"]($box_s);")
+    q.push("relation[\"leisure\"~\"park|garden\"][\"type\"=\"multipolygon\"]($box_s);")
+    q.push("way[\"natural\"~\"wood|grassland\"]($box_s);")
+    q.push(");(._;>;);out body;")
+    q
+}
+
+priv fn quantize_cache_key(bbox: core.GeoBBox) -> str {
+    let sig = "v1|${core.fmt_fixed(bbox.south, 4u64)}|${core.fmt_fixed(bbox.west, 4u64)}|${core.fmt_fixed(bbox.north, 4u64)}|${core.fmt_fixed(bbox.east, 4u64)}"
+    "overpass/${hash_key_hex(sig)}.json"
+}
+
+/// Fetches raw Overpass JSON for `bbox` using disk cache and automatic mirror fallback.
+pub fn fetch_overpass_raw(bbox: core.GeoBBox, opts: FetchOpts) -> (str, bool) needs { MapHttp, MapCache } fails { MapIoError } {
+    let key = quantize_cache_key(bbox)
+    if opts.use_cache && !opts.refresh {
+        if MapCache.read(key, OVERPASS_TTL_S, opts.offline) is .Some(cached) {
+            let text = std.text.from_utf8_slice(cached.view_of()) catch { _ =>
+                fail MapIoError.DecodeError { msg: "cached Overpass JSON is not UTF-8" }
+            }
+            return (move text, true)
+        }
+    }
+    if opts.offline {
+        fail MapIoError.OfflineMiss { msg: "map area not found in offline cache" }
+    }
+    let query = build_overpass_query(bbox)
+    let form_body = "data=${url_encode(query)}"
+    let mirrors: [str; 2] = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    ]
+    let last_err = MapIoError.Network { msg: "all Overpass mirrors failed" }
+    for url in mirrors {
+        let res = try {
+            MapHttp.post_form_bytes(url, form_body, DEFAULT_USER_AGENT, opts.timeout_s)?
+        } catch {
+            e => {
+                last_err = e
+                continue
+            }
+        }
+        if res.status == 429u64 {
+            last_err = MapIoError.RateLimited { msg: "Overpass mirror rate limited: $url" }
+            continue
+        }
+        if res.status < 200u64 || res.status >= 300u64 {
+            last_err = MapIoError.HttpStatus { status: res.status, msg: "Overpass HTTP ${res.status} from $url" }
+            continue
+        }
+        if opts.use_cache {
+            MapCache.write(key, res.body.view_of())
+        }
+        let text = std.text.from_utf8_slice(res.body.view_of()) catch { _ =>
+            fail MapIoError.DecodeError { msg: "Overpass response is not valid UTF-8" }
+        }
+        return (move text, false)
+    }
+    fail last_err
+}
+
+/// Fetches and parses OpenStreetMap features for `center` and `radius_m`.
+/// Returns `(map, from_cache)`.
+pub fn fetch_osm_map(center: core.GeoCoord, radius_m: f64, opts: FetchOpts) -> (core.OsmMap, bool) needs { MapHttp, MapCache } fails { MapIoError, core.CoreError } {
+    let bbox = core.bbox_for_radius(center, radius_m, 1.08)
+    let (json_text, from_cache) = fetch_overpass_raw(bbox, opts)?
+    let map = core.parse_overpass_json(json_text)?
+    (move map, from_cache)
+}

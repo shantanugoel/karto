@@ -1,0 +1,235 @@
+namespace core
+
+/// 3D single-precision vertex for STL mesh storage.
+@derive(Copy, Eq, Show)
+pub struct Vec3f {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn Vec3f.new(x: f32, y: f32, z: f32) -> Vec3f {
+    Vec3f { x, y, z }
+}
+
+/// Indexed triangle referring to `Mesh.vertices`.
+@derive(Copy, Eq, Show)
+pub struct Tri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// Axis-aligned bounding box in millimeters.
+@derive(Copy, Eq, Show)
+pub struct MeshBounds {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+}
+
+pub fn MeshBounds.size_x(b: MeshBounds) -> f32 { b.max_x - b.min_x }
+pub fn MeshBounds.size_y(b: MeshBounds) -> f32 { b.max_y - b.min_y }
+pub fn MeshBounds.size_z(b: MeshBounds) -> f32 { b.max_z - b.min_z }
+
+/// Indexed triangle mesh in millimeters (right-handed Z-up).
+pub struct Mesh {
+    pub vertices: Vec<Vec3f>
+    pub tris: Vec<Tri>
+}
+
+pub fn Mesh.empty() -> Mesh {
+    Mesh { vertices: [], tris: [] }
+}
+
+pub fn Mesh.bounds(m: Mesh) -> MeshBounds {
+    if m.vertices.len() == 0 {
+        return MeshBounds { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+    }
+    let v0 = m.vertices[0]
+    let min_x = v0.x
+    let min_y = v0.y
+    let min_z = v0.z
+    let max_x = v0.x
+    let max_y = v0.y
+    let max_z = v0.z
+    for v in m.vertices {
+        if v.x < min_x { min_x = v.x }
+        if v.y < min_y { min_y = v.y }
+        if v.z < min_z { min_z = v.z }
+        if v.x > max_x { max_x = v.x }
+        if v.y > max_y { max_y = v.y }
+        if v.z > max_z { max_z = v.z }
+    }
+    MeshBounds { min_x, min_y, min_z, max_x, max_y, max_z }
+}
+
+/// Computes unit outward face normal (in f64 intermediates to avoid cancellation) and area.
+pub fn tri_normal_and_area(v0: Vec3f, v1: Vec3f, v2: Vec3f) -> (Vec3f, f64) {
+    let ax = v1.x.to_f64() - v0.x.to_f64()
+    let ay = v1.y.to_f64() - v0.y.to_f64()
+    let az = v1.z.to_f64() - v0.z.to_f64()
+    let bx = v2.x.to_f64() - v0.x.to_f64()
+    let by = v2.y.to_f64() - v0.y.to_f64()
+    let bz = v2.z.to_f64() - v0.z.to_f64()
+    let cx = ay * bz - az * by
+    let cy = az * bx - ax * bz
+    let cz = ax * by - ay * bx
+    let len = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+    if len <= 1e-18 || !std.f64.is_finite(len) {
+        return (Vec3f.new(0.0, 0.0, 0.0), 0.0)
+    }
+    let inv = 1.0 / len
+    (Vec3f.new((cx * inv).to_f32(), (cy * inv).to_f32(), (cz * inv).to_f32()), len * 0.5)
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+/// Encodes `mesh` as a standard little-endian binary STL file.
+pub fn encode_binary_stl(mesh: Mesh, header_text: str) -> Vec<u8> {
+    let tri_count = mesh.tris.len()
+    let out = std.bytes.Bytes.with_capacity(84u64 + tri_count * 50u64)
+    for i in 0u64..80u64 {
+        if i < header_text.len() {
+            out.push_byte(header_text.byte(i))
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+    out.push_u32_le(tri_count.to_u32())
+    for t in mesh.tris {
+        let v0 = mesh.vertices[t.a.to_u64()]
+        let v1 = mesh.vertices[t.b.to_u64()]
+        let v2 = mesh.vertices[t.c.to_u64()]
+        let (n, _) = tri_normal_and_area(v0, v1, v2)
+        push_f32_le(mut out, n.x)
+        push_f32_le(mut out, n.y)
+        push_f32_le(mut out, n.z)
+        push_f32_le(mut out, v0.x)
+        push_f32_le(mut out, v0.y)
+        push_f32_le(mut out, v0.z)
+        push_f32_le(mut out, v1.x)
+        push_f32_le(mut out, v1.y)
+        push_f32_le(mut out, v1.z)
+        push_f32_le(mut out, v2.x)
+        push_f32_le(mut out, v2.y)
+        push_f32_le(mut out, v2.z)
+        out.push_u16_le(0u16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct VertBits {
+    x: u32
+    y: u32
+    z: u32
+}
+
+priv fn norm_zero_bits(v: f32) -> u32 {
+    if v == 0.0 { 0u32 } else { v.to_bits() }
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f32_le(data: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(data, off))
+}
+
+priv fn add_dedup_vert(mut verts: Vec<Vec3f>, mut map: Map<VertBits, u32>, x: f32, y: f32, z: f32) -> u32 {
+    let key = VertBits { x: norm_zero_bits(x), y: norm_zero_bits(y), z: norm_zero_bits(z) }
+    if map.lookup(key) is .Some(idx) {
+        return idx
+    }
+    let idx = verts.len().to_u32()
+    verts.push(Vec3f.new(x, y, z))
+    map.insert(key, idx)
+    idx
+}
+
+priv fn decode_binary_stl(data: [u8]) -> Mesh fails { CoreError } {
+    if data.len() < 84u64 {
+        fail CoreError.MalformedStl { msg: "binary STL shorter than 84-byte header" }
+    }
+    let tri_count = read_u32_le(data, 80u64).to_u64()
+    let expected = 84u64 + tri_count * 50u64
+    if data.len() < expected {
+        fail CoreError.MalformedStl { msg: "binary STL truncated: expected $expected bytes, got ${data.len()}" }
+    }
+    let verts: Vec<Vec3f> = []
+    let tris: Vec<Tri> = Vec.with_capacity<Tri>(tri_count)
+    let dedup: Map<VertBits, u32> = Map.new<VertBits, u32>()
+    for i in 0u64..tri_count {
+        let base = 84u64 + i * 50u64 + 12u64
+        let a = add_dedup_vert(mut verts, mut dedup, read_f32_le(data, base), read_f32_le(data, base + 4u64), read_f32_le(data, base + 8u64))
+        let b = add_dedup_vert(mut verts, mut dedup, read_f32_le(data, base + 12u64), read_f32_le(data, base + 16u64), read_f32_le(data, base + 20u64))
+        let c = add_dedup_vert(mut verts, mut dedup, read_f32_le(data, base + 24u64), read_f32_le(data, base + 28u64), read_f32_le(data, base + 32u64))
+        tris.push(Tri { a, b, c })
+    }
+    Mesh { vertices: move verts, tris: move tris }
+}
+
+priv fn decode_ascii_stl(text: str) -> Mesh fails { CoreError } {
+    let verts: Vec<Vec3f> = []
+    let tris: Vec<Tri> = []
+    let dedup: Map<VertBits, u32> = Map.new<VertBits, u32>()
+    let pending: Vec<u32> = []
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("vertex ") || t.starts_with("vertex\t") {
+            let parts = t.split(" ")
+            let nums: Vec<f32> = []
+            for p in parts {
+                let pt = p.trim()
+                if pt.len() == 0 || pt == "vertex" { continue }
+                let val = std.num.parse_f64(pt) catch { _ => fail CoreError.MalformedStl { msg: "invalid vertex coordinate '$pt'" } }
+                nums.push(val.to_f32())
+            }
+            if nums.len() >= 3u64 {
+                pending.push(add_dedup_vert(mut verts, mut dedup, nums[0], nums[1], nums[2]))
+                if pending.len() == 3u64 {
+                    tris.push(Tri { a: pending[0], b: pending[1], c: pending[2] })
+                    pending.clear()
+                }
+            }
+        }
+    }
+    if tris.len() == 0u64 {
+        fail CoreError.MalformedStl { msg: "ASCII STL contains no triangles" }
+    }
+    Mesh { vertices: move verts, tris: move tris }
+}
+
+/// Decodes either a binary or ASCII STL byte buffer, deduplicating vertices by exact bit pattern.
+pub fn decode_stl(data: [u8]) -> Mesh fails { CoreError } {
+    if data.len() < 84u64 {
+        // Might still be a very small ASCII STL.
+        let txt = std.text.from_utf8_slice(data) catch { _ => fail CoreError.MalformedStl { msg: "STL file too small" } }
+        if txt.trim().starts_with("solid") {
+            return decode_ascii_stl(txt)?
+        }
+        fail CoreError.MalformedStl { msg: "STL file shorter than 84 bytes" }
+    }
+    let tri_count = read_u32_le(data, 80u64).to_u64()
+    let expected_bin = 84u64 + tri_count * 50u64
+    if data.len() == expected_bin {
+        return decode_binary_stl(data)?
+    }
+    // Check for ASCII prefix "solid" when byte length does not match binary header.
+    if data[0] == 115u8 && data[1] == 111u8 && data[2] == 108u8 && data[3] == 105u8 && data[4] == 100u8 {
+        let txt = std.text.from_utf8_slice(data) catch { _ => fail CoreError.MalformedStl { msg: "invalid UTF-8 in ASCII STL" } }
+        return decode_ascii_stl(txt)?
+    }
+    decode_binary_stl(data)?
+}

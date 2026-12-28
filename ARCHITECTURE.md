@@ -1,0 +1,57 @@
+# MapTo3D Architecture
+
+MapTo3D converts real-world geographic areas into watertight, 2-manifold, FDM-printable STL plaques in pure Blood, paired with a native desktop studio GUI and a scriptable CLI.
+
+## Workspace & Capability Boundaries
+
+Blood's `caps` manifest rules enforce a strict separation between pure geometry/rendering and external I/O:
+
+| Package | `caps` | Responsibility |
+|---|---|---|
+| `pkg/core` | `[]` | Coordinates, projections, Overpass/Nominatim JSON parsing, geometric stroke font, 2.5D heightfield rasterization, DFM sanitizer, conformal quadtree mesher, binary/ASCII STL codec, independent mesh + DFM verifier. |
+| `pkg/render` | `[]` | Pure software Z-buffer 3D rasterizer, orbit camera, layer-by-layer Z cross-section clipping, multi-color/clay/elevation/DFM-issue shading, 2D slippy-map tile compositor and footprint overlay, P6 PPM export. |
+| `pkg/mapdata` | `[.Fs, .Process, .Env, .Clock]` | Typed `service MapHttp` and `service MapCache` interfaces, Nominatim place search, Overpass fetching with mirror fallback, OSM PNG tile decoding via `pkg/image`, disk cache, and offline `Stub`/`Mem` test layers. |
+| `pkg/app` | full host (entry `app.main`) | Composition root (`std.sys.Host`, `MapHttp.Curl`, `MapCache.Disk`, `ui.WindowHost`), CLI subcommands, and the native `pkg/ui` desktop app (`MapTo3D Studio`). |
+
+## Geometry Pipeline & Manifold Guarantee
+
+Direct extrusion of raw OpenStreetMap polygons produces self-intersections, sliver walls, and T-junctions. Instead, `pkg/core` builds geometry on a quantized 2.5D integer-layer heightfield:
+
+1. **Projection (`projection.blood`)**: Maps WGS84 coordinates onto a local tangent plane centered at the plaque midpoint, scaled to millimeters inside the inner map area (`+X` East, `+Y` North, `+Z` Up).
+2. **Layer Quantization (`heightfield.blood`)**: Every cell `(x, y)` stores an exact `u16` layer count (`layer * layer_height_mm`). Feature classes sit on crisp, non-overlapping Z bands for predictable single-extruder filament swaps:
+   - Water / Base (`>= min_base_mm`) -> Land -> Parks -> Roads -> Buildings (scaled from OSM `height` / `building:levels` and aspect-clamped) -> Raised Frame -> Embossed Title Label.
+   - Linear features (roads, waterways) and built-in stroke font glyphs (`font.blood`) are capsule-rasterized at `>= min_feature_mm` (default `max(2 * nozzle_mm, 0.80 mm)`).
+3. **DFM Sanitizer (`dfm.blood`)**:
+   - Retains only the largest 4-connected occupied component (`layers > 0`) to eliminate floating islands.
+   - Raises all occupied cells to at least `min_base_mm`.
+   - Prunes isolated 1-cell needles and clamps extreme height-to-width spires.
+   - Runs a strictly monotonic fixed-point pass over every 2x2 block (including a 1-cell `0`-padded outer border) to eliminate diagonal checkerboard pinches (`min(h00, h11) > max(h01, h10)` and the symmetric diagonal). With 0 pinches remaining, every emitted edge has degree 2 and every vertex has a single manifold fan.
+4. **Conformal Quadtree Mesher (`mesher.blood`)**:
+   - Decomposes the heightfield into uniform-height quadtree leaves (and the solid `z = 0` footprint into a binary mask quadtree), cutting triangle count roughly 5x to 15x versus raw voxels.
+   - Uses exact half-grid integer vertex keys `(2*x, 2*y, z)` so leaf center-fan vertices deduplicate without floating-point drift.
+   - Top leaves match neighboring height-leaf boundary splits; bottom leaves match interior bottom-leaf splits and BOTH inside/outside height-leaf splits along silhouette edges so bottom and skirt vertices coincide exactly.
+   - Vertical walls between adjacent leaves use a 2-pointer merge over the sorted distinct Z heights of the 4 grid cells incident to each corner, eliminating vertical T-junctions.
+
+## Independent Verification (`verify.blood`)
+
+`verify_mesh` audits any `core.Mesh` (generated or decoded from an external STL) without trusting the generator:
+- Degenerate/non-finite triangles
+- Watertightness (0 boundary edges)
+- 2-Manifold edges (undirected degree == 2, directed half-edge count == 1)
+- 2-Manifold vertices (single connected fan component around every vertex)
+- Positive signed volume and Euler characteristic
+- Single connected shell count (no floating parts)
+- Overhang angle check (`<= 45 deg` for downward faces above `z = 0`)
+- Grounding (`min_z == 0`), printer bed fit, and layer-height Z alignment
+
+Offending overhang triangles and problem edges are returned in `DfmReport` so the 3D viewer highlights them visually in `Issues` mode.
+
+## MapTo3D Studio & Viewer Architecture
+
+- **Pure UI state & view**: `studio_draw` and `studio_on_pure` hold zero I/O effects and are exercised headlessly in `studio_tests.blood` using `ui.Scene.open`, `ui.FakeShell`, and `ui.OutlineText`.
+- **Effect isolation via `PendingIo`**: Buttons and gestures set `state.pending_io` (`Search`, `FetchTiles`, `RefreshTiles`, `BuildLive`, `ExportStl`). `run_studio` drives `step_host_with` -> `present` -> `poll_inputs_with`, drains `state.process_pending_io()` under the live `MapHttp`/`MapCache`/`Fs` layers, uploads updated RGBA8 buffers via `ui.WindowHost.image`, and calls `scene.invalidate()`.
+- **Responsive rendering**: 2D map panning reuses RAM-cached decoded 256x256 OSM tiles (with a dark cartographic graticule fallback when offline). 3D orbiting renders at half resolution (`320x240`) while dragging and settles to crisp full resolution (`640x480`) on release.
+
+## Transport Tradeoff
+
+Blood's first-party `pkg/http` / `pkg/tls` packages are currently early pre-alpha without transparent content decompression. The live `MapHttp.Curl` layer invokes system `curl` via `std.sys.Process` argv (no shell) with `--compressed`, timeouts, and temp files for binary PNG responses and arbitrarily large Overpass POST queries. Because it sits behind `service MapHttp`, swapping to native Blood HTTP later requires replacing only one layer.

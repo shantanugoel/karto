@@ -1,0 +1,4 @@
+Workspace {
+    members: ["pkg/core", "pkg/render", "pkg/mapdata", "pkg/app"]
+    grants: []
+}

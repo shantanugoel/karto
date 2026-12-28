@@ -1,0 +1,408 @@
+namespace app
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg = "MapTo3D - DFM-verified real-world map to 3D printable STL generator\n\n"
+    msg.push("Usage:\n")
+    msg.push("  mapto3d                          Launch MapTo3D Studio GUI\n")
+    msg.push("  mapto3d studio [options]         Launch MapTo3D Studio GUI\n")
+    msg.push("  mapto3d generate [options]       Fetch map data, verify DFM, and write STL\n")
+    msg.push("  mapto3d inspect <file.stl>       Independently verify mesh & printability\n")
+    msg.push("  mapto3d view <file.stl>          Open an existing STL in the 3D inspector\n")
+    msg.push("  mapto3d preview <file.stl> --out <file.ppm> [options]\n\n")
+    msg.push("Generate options:\n")
+    msg.push("  --place NAME        Geocode place via Nominatim (e.g. \"Shibuya, Tokyo\")\n")
+    msg.push("  --lat F64 --lon F64 Explicit center coordinates\n")
+    msg.push("  --radius M          Selection radius in meters (default: 400)\n")
+    msg.push("  --size MM           Plaque outer size in mm (default: 120)\n")
+    msg.push("  --shape S           rect | rounded | circle (default: rounded)\n")
+    msg.push("  --nozzle MM         Nozzle diameter in mm (default: 0.4)\n")
+    msg.push("  --layer-height MM   Layer height in mm (default: 0.2)\n")
+    msg.push("  --building-scale X  Building height multiplier (default: 1.0)\n")
+    msg.push("  --title TEXT        Embossed plaque title label\n")
+    msg.push("  --theme T           carto | nordic | topo | mono (default: carto)\n")
+    msg.push("  --out FILE.stl      Output binary STL path (default: map.stl)\n")
+    msg.push("  --input FILE.json   Load offline Overpass JSON fixture instead of fetching\n")
+    msg.push("  --demo              Use built-in procedural demo city (zero network)\n")
+    msg.push("  --preview FILE.ppm  Also export a 3D software-rendered PPM preview\n")
+    msg.push("  --view              Open MapTo3D Studio on the generated model\n")
+    msg.push("  --cache-dir DIR     Override disk cache directory\n")
+    msg.push("  --no-cache          Disable reading/writing cache\n")
+    msg.push("  --refresh           Bypass cache and re-fetch live data\n")
+    msg.push("  --offline           Use cached data only (fail on cache miss)\n\n")
+    msg.push("Inspect options:\n")
+    msg.push("  --json              Emit JSON report\n")
+    msg.push("  --nozzle MM         Nozzle diameter for DFM checks\n")
+    msg.push("  --layer-height MM   Layer height for Z alignment check\n\n")
+    msg.push("Preview options:\n")
+    msg.push("  --out FILE.ppm      Output PPM image path\n")
+    msg.push("  --mode M            filament | clay | height | issues (default: clay)\n")
+    msg.push("  --slice-z MM        Enable layer cross-section cut at Z height in mm\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of()) catch { _ => () }
+}
+
+priv fn flag_val(args: [str], i: u64) -> Option<str> {
+    if i + 1u64 < args.len() { .Some(args[i + 1u64].clone()) } else { .None }
+}
+
+priv fn parse_f64_flag(val: str, name: str) -> f64 fails { core.CoreError } {
+    std.num.parse_f64(val) catch { _ =>
+        fail core.CoreError.InvalidConfig { msg: "invalid number for $name: '$val'" }
+    }
+}
+
+priv fn run_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = ""
+    let as_json = false
+    let nozzle: f64 = 0.4
+    let lh: f64 = 0.2
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else if a == "--nozzle" {
+            if flag_val(args, i) is .Some(v) {
+                nozzle = parse_f64_flag(v, "--nozzle") catch {
+                    core.CoreError.InvalidConfig { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 }
+                    _ => { return 2u8 }
+                }
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if a == "--layer-height" {
+            if flag_val(args, i) is .Some(v) {
+                lh = parse_f64_flag(v, "--layer-height") catch {
+                    core.CoreError.InvalidConfig { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 }
+                    _ => { return 2u8 }
+                }
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if !a.starts_with("-") && path.len() == 0u64 {
+            path = a.clone()
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    if path.len() == 0u64 {
+        std.sys.Stdio.eprintln("error: inspect requires an STL file path")
+        return 2u8
+    }
+    let bytes = std.sys.Fs.read(path) catch { e => {
+        std.sys.Stdio.eprintln("error: could not read $path: $e")
+        return 1u8
+    } }
+    let mesh = core.decode_stl(bytes.view_of()) catch { e => {
+        std.sys.Stdio.eprintln("error: could not decode STL $path: $e")
+        return 1u8
+    } }
+    let prof = core.PrinterProfile.for_nozzle(nozzle, lh)
+    let report = core.verify_mesh(mesh, prof)
+    let out = if as_json {
+        "${std.json.encode(report.to_json_summary())}\n"
+    } else {
+        core.format_report(report, .None)
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch { _ => () }
+    if report.passed { 0u8 } else { 1u8 }
+}
+
+priv fn run_preview(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let in_path = ""
+    let out_path = "preview.ppm"
+    let mode_s = "clay"
+    let slice_on = false
+    let slice_z: f32 = 0.0
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out" {
+            if flag_val(args, i) is .Some(v) { out_path = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--mode" {
+            if flag_val(args, i) is .Some(v) { mode_s = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--slice-z" {
+            if flag_val(args, i) is .Some(v) {
+                slice_z = (parse_f64_flag(v, "--slice-z") catch { _ => 0.0 }).to_f32()
+                slice_on = true
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if !a.starts_with("-") && in_path.len() == 0u64 {
+            in_path = a.clone()
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    if in_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("error: preview requires an STL file path")
+        return 2u8
+    }
+    let bytes = std.sys.Fs.read(in_path) catch { e => {
+        std.sys.Stdio.eprintln("error: could not read $in_path: $e")
+        return 1u8
+    } }
+    let mesh = core.decode_stl(bytes.view_of()) catch { e => {
+        std.sys.Stdio.eprintln("error: could not decode STL: $e")
+        return 1u8
+    } }
+    let report = core.verify_mesh(mesh, core.PrinterProfile.default())
+    let mode: render.ShadingMode = if mode_s == "filament" {
+        .Filament
+    } else if mode_s == "height" || mode_s == "elevation" {
+        .Elevation
+    } else if mode_s == "issues" || mode_s == "dfm" {
+        .DfmIssues
+    } else {
+        .Clay
+    }
+    let cam = render.OrbitCamera.fit_bounds(mesh.bounds())
+    let opts = render.Render3dOpts { mode, slice_enabled: slice_on, slice_z_mm: slice_z, ..render.Render3dOpts {} }
+    let fb = render.render_mesh_3d(640u64, 480u64, mesh, .Some(report), .None, cam, opts)
+    let ppm = render.encode_ppm(fb)
+    std.sys.Fs.write(out_path, ppm) catch { e => {
+        std.sys.Stdio.eprintln("error: failed to write $out_path: $e")
+        return 1u8
+    } }
+    std.sys.Stdio.eprintln("Wrote preview: $out_path")
+    0u8
+}
+
+priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let place = ""
+    let has_lat = false
+    let has_lon = false
+    let lat: f64 = 35.6595
+    let lon: f64 = 139.7005
+    let radius_m: f64 = 400.0
+    let size_mm: f64 = 120.0
+    let shape = core.PlaqueShape.Rounded
+    let nozzle: f64 = 0.4
+    let lh: f64 = 0.2
+    let b_scale: f64 = 1.0
+    let title = ""
+    let theme = core.ColorTheme.ClassicCarto
+    let out_path = "map.stl"
+    let input_json = ""
+    let preview_path = ""
+    let use_demo = false
+    let open_view = false
+    let opts = mapdata.FetchOpts.default()
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--place" {
+            if flag_val(args, i) is .Some(v) { place = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--lat" {
+            if flag_val(args, i) is .Some(v) { lat = parse_f64_flag(v, "--lat") catch { _ => lat }; has_lat = true; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--lon" {
+            if flag_val(args, i) is .Some(v) { lon = parse_f64_flag(v, "--lon") catch { _ => lon }; has_lon = true; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--radius" {
+            if flag_val(args, i) is .Some(v) { radius_m = parse_f64_flag(v, "--radius") catch { _ => radius_m }; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--size" {
+            if flag_val(args, i) is .Some(v) { size_mm = parse_f64_flag(v, "--size") catch { _ => size_mm }; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--shape" {
+            if flag_val(args, i) is .Some(v) {
+                shape = core.PlaqueShape.from_name(v) ?? shape
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if a == "--nozzle" {
+            if flag_val(args, i) is .Some(v) { nozzle = parse_f64_flag(v, "--nozzle") catch { _ => nozzle }; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--layer-height" {
+            if flag_val(args, i) is .Some(v) { lh = parse_f64_flag(v, "--layer-height") catch { _ => lh }; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--building-scale" {
+            if flag_val(args, i) is .Some(v) { b_scale = parse_f64_flag(v, "--building-scale") catch { _ => b_scale }; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--title" {
+            if flag_val(args, i) is .Some(v) { title = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--theme" {
+            if flag_val(args, i) is .Some(v) { theme = core.ColorTheme.from_name(v) ?? theme; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--out" {
+            if flag_val(args, i) is .Some(v) { out_path = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--input" {
+            if flag_val(args, i) is .Some(v) { input_json = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--preview" {
+            if flag_val(args, i) is .Some(v) { preview_path = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--cache-dir" {
+            if flag_val(args, i) is .Some(v) { cache_dir = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--demo" {
+            use_demo = true; i = i + 1u64
+        } else if a == "--view" {
+            open_view = true; i = i + 1u64
+        } else if a == "--no-cache" {
+            opts.use_cache = false; i = i + 1u64
+        } else if a == "--refresh" {
+            opts.refresh = true; i = i + 1u64
+        } else if a == "--offline" {
+            opts.offline = true; i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+        let center = core.GeoCoord.new(lat, lon)
+        let label = if title.len() > 0u64 { title.clone() } else if place.len() > 0u64 { place.clone() } else { "MAP PLAQUE" }
+        let map = if use_demo {
+            core.sample_demo_map(center)
+        } else if input_json.len() > 0u64 {
+            let txt = std.sys.Fs.read_text(input_json) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: could not read $input_json"); return 1u8 }
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("error: $input_json is not valid UTF-8"); return 1u8 }
+            }
+            core.parse_overpass_json(txt) catch { e => {
+                std.sys.Stdio.eprintln("error: invalid Overpass JSON: $e")
+                return 1u8
+            } }
+        } else {
+            if place.len() > 0u64 && !(has_lat && has_lon) {
+                let hits = mapdata.search_places(place, opts) catch {
+                    mapdata.MapIoError.Network { msg } => { std.sys.Stdio.eprintln("error: network error geocoding '$place': $msg"); return 1u8 }
+                    mapdata.MapIoError.HttpStatus { msg, .. } => { std.sys.Stdio.eprintln("error: geocoding '$place' failed: $msg"); return 1u8 }
+                    mapdata.MapIoError.RateLimited { msg } => { std.sys.Stdio.eprintln("error: rate limited geocoding '$place': $msg"); return 1u8 }
+                    mapdata.MapIoError.NotFound { msg } => { std.sys.Stdio.eprintln("error: place not found '$place': $msg"); return 1u8 }
+                    mapdata.MapIoError.OfflineMiss { msg } => { std.sys.Stdio.eprintln("error: offline cache miss for '$place': $msg"); return 1u8 }
+                    mapdata.MapIoError.CacheIo { msg } => { std.sys.Stdio.eprintln("error: cache error for '$place': $msg"); return 1u8 }
+                    mapdata.MapIoError.DecodeError { msg } => { std.sys.Stdio.eprintln("error: decode error for '$place': $msg"); return 1u8 }
+                    core.CoreError.MalformedJson { msg } => { std.sys.Stdio.eprintln("error: invalid Nominatim JSON: $msg"); return 1u8 }
+                    _ => { std.sys.Stdio.eprintln("error: geocoding '$place' failed"); return 1u8 }
+                }
+                center = hits[0].coord
+                if title.len() == 0u64 { label = hits[0].short_name.clone() }
+                std.sys.Stdio.eprintln("Resolved '$place' -> ${hits[0].display_name} (${core.fmt_fixed(center.lat, 5u64)}, ${core.fmt_fixed(center.lon, 5u64)})")
+            } else if !has_lat || !has_lon {
+                std.sys.Stdio.eprintln("error: provide --place, --lat/--lon, --input, or --demo")
+                return 2u8
+            }
+            let (osm, from_cache) = mapdata.fetch_osm_map(center, radius_m, opts) catch {
+                mapdata.MapIoError.Network { msg } => { std.sys.Stdio.eprintln("error: network error fetching map: $msg"); return 1u8 }
+                mapdata.MapIoError.HttpStatus { msg, .. } => { std.sys.Stdio.eprintln("error: map fetch HTTP error: $msg"); return 1u8 }
+                mapdata.MapIoError.RateLimited { msg } => { std.sys.Stdio.eprintln("error: Overpass rate limited: $msg"); return 1u8 }
+                mapdata.MapIoError.NotFound { msg } => { std.sys.Stdio.eprintln("error: map data not found: $msg"); return 1u8 }
+                mapdata.MapIoError.OfflineMiss { msg } => { std.sys.Stdio.eprintln("error: offline cache miss: $msg"); return 1u8 }
+                mapdata.MapIoError.CacheIo { msg } => { std.sys.Stdio.eprintln("error: cache error: $msg"); return 1u8 }
+                mapdata.MapIoError.DecodeError { msg } => { std.sys.Stdio.eprintln("error: decode error: $msg"); return 1u8 }
+                core.CoreError.MalformedJson { msg } => { std.sys.Stdio.eprintln("error: invalid Overpass JSON: $msg"); return 1u8 }
+                _ => { std.sys.Stdio.eprintln("error: map fetch failed"); return 1u8 }
+            }
+            let src_note = if from_cache { "cache" } else { "live Overpass" }
+            std.sys.Stdio.eprintln("Loaded OSM data from $src_note: ${osm.buildings.len()} buildings, ${osm.roads.len()} roads, ${osm.water_polys.len() + osm.waterways.len()} water, ${osm.parks.len()} parks")
+            move osm
+        }
+
+        let prof = core.PrinterProfile.for_nozzle(nozzle, lh)
+        let cfg = core.BuildConfig {
+            center
+            radius_m
+            size_mm
+            cell_mm: core.effective_cell_mm(size_mm, 0.35)
+            shape
+            building_scale: b_scale
+            title
+            profile: prof
+            theme
+            ..core.BuildConfig {}
+        }
+        cfg.validate() catch { e => {
+            std.sys.Stdio.eprintln("error: invalid config: $e")
+            return 2u8
+        } }
+        let (hf, plan, warnings) = core.build_heightfield(map, cfg)
+        let stats = core.sanitize_heightfield(mut hf, prof)
+        let mesh = core.mesh_heightfield(hf)
+        let report = core.verify_mesh(mesh, prof)
+        let stl_bytes = core.encode_binary_stl(mesh, "MapTo3D $label")
+        let stl_kb = stl_bytes.len() / 1024u64
+
+        std.sys.Fs.write(out_path, stl_bytes) catch { e => {
+            std.sys.Stdio.eprintln("error: could not write $out_path: $e")
+            return 1u8
+        } }
+        let guide_path = if out_path.ends_with(".stl") {
+            "${out_path[0..out_path.len() - 4u64]}_swaps.txt"
+        } else {
+            "${out_path}_swaps.txt"
+        }
+        std.sys.Fs.write(guide_path, std.bytes.of_str(plan.format_guide())) catch { e => {
+            std.sys.Stdio.eprintln("warning: failed to write swap guide $guide_path: $e")
+        } }
+
+        if preview_path.len() > 0u64 {
+            let cam = render.OrbitCamera.fit_bounds(mesh.bounds())
+            let fb = render.render_mesh_3d(640u64, 480u64, mesh, .Some(report), .Some(plan), cam, render.Render3dOpts {})
+            std.sys.Fs.write(preview_path, render.encode_ppm(fb)) catch { e =>
+                std.sys.Stdio.eprintln("warning: failed to write preview $preview_path: $e")
+            }
+            std.sys.Stdio.eprintln("Wrote preview: $preview_path")
+        }
+
+        let summary = core.format_report(report, .Some(plan.clone()))
+        std.sys.Stdio.write_out(std.bytes.of_str(summary).view_of()) catch { _ => () }
+        std.sys.Stdio.eprintln("DFM sanitizer: removed ${stats.removed_islands} islands, pruned ${stats.pruned_spikes} spikes, resolved ${stats.resolved_pinches} pinches")
+        for w in warnings {
+            std.sys.Stdio.eprintln("warning: $w")
+        }
+        std.sys.Stdio.eprintln("Wrote binary STL: $out_path ($stl_kb KB) and swap guide: $guide_path")
+
+        if open_view {
+            let st = StudioState.new_default(cache_dir)
+            st.center = center
+            st.radius_m = radius_m.to_f32()
+            st.size_mm = size_mm.to_f32()
+            st.title_field.set(label)
+            st.apply_built_model(label, move mesh, move report, .Some(move plan), move warnings)
+            return run_studio(mut st)
+        }
+        if report.passed { 0u8 } else { 1u8 }
+    }
+}
+
+pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let cache_dir = mapdata.default_cache_dir()
+    if args.len() == 0u64 {
+        let st = StudioState.new_default(cache_dir)
+        provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+            return run_studio(mut st)
+        }
+    }
+    let cmd = args[0]
+    let rest = if args.len() > 1u64 { args[1..args.len()] } else { args[0..0] }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_usage()
+        0u8
+    } else if cmd == "studio" {
+        let st = StudioState.new_default(cache_dir)
+        provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+            run_studio(mut st)
+        }
+    } else if cmd == "generate" {
+        run_generate(rest, mut cache_dir)
+    } else if cmd == "inspect" {
+        run_inspect(rest)
+    } else if cmd == "preview" {
+        run_preview(rest)
+    } else if cmd == "view" {
+        if rest.len() == 0u64 {
+            std.sys.Stdio.eprintln("error: view requires an STL file path")
+            return 2u8
+        }
+        let path = rest[0]
+        let bytes = std.sys.Fs.read(path) catch { e => {
+            std.sys.Stdio.eprintln("error: could not read $path: $e")
+            return 1u8
+        } }
+        let mesh = core.decode_stl(bytes.view_of()) catch { e => {
+            std.sys.Stdio.eprintln("error: could not decode STL: $e")
+            return 1u8
+        } }
+        let report = core.verify_mesh(mesh, core.PrinterProfile.default())
+        let st = StudioState.new_default(cache_dir)
+        st.apply_built_model(path, move mesh, move report, .None, [])
+        provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+            run_studio(mut st)
+        }
+    } else {
+        std.sys.Stdio.eprintln("unknown command '$cmd'")
+        print_usage()
+        2u8
+    }
+}

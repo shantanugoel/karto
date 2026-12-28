@@ -1,0 +1,307 @@
+namespace core
+
+priv fn make_unit_cube(ox: f32, oy: f32, oz: f32, sz: f32) -> Mesh {
+    let x1 = ox + sz
+    let y1 = oy + sz
+    let z1 = oz + sz
+    let verts: Vec<Vec3f> = [
+        Vec3f.new(ox, oy, oz), // 0
+        Vec3f.new(x1, oy, oz), // 1
+        Vec3f.new(x1, y1, oz), // 2
+        Vec3f.new(ox, y1, oz), // 3
+        Vec3f.new(ox, oy, z1), // 4
+        Vec3f.new(x1, oy, z1), // 5
+        Vec3f.new(x1, y1, z1), // 6
+        Vec3f.new(ox, y1, z1), // 7
+    ]
+    let tris: Vec<Tri> = [
+        // Bottom (-Z)
+        Tri { a: 0u32, b: 2u32, c: 1u32 },
+        Tri { a: 0u32, b: 3u32, c: 2u32 },
+        // Top (+Z)
+        Tri { a: 4u32, b: 5u32, c: 6u32 },
+        Tri { a: 4u32, b: 6u32, c: 7u32 },
+        // South (-Y)
+        Tri { a: 0u32, b: 1u32, c: 5u32 },
+        Tri { a: 0u32, b: 5u32, c: 4u32 },
+        // North (+Y)
+        Tri { a: 2u32, b: 3u32, c: 7u32 },
+        Tri { a: 2u32, b: 7u32, c: 6u32 },
+        // West (-X)
+        Tri { a: 3u32, b: 0u32, c: 4u32 },
+        Tri { a: 3u32, b: 4u32, c: 7u32 },
+        // East (+X)
+        Tri { a: 1u32, b: 2u32, c: 6u32 },
+        Tri { a: 1u32, b: 6u32, c: 5u32 },
+    ]
+    Mesh { vertices: move verts, tris: move tris }
+}
+
+test "projection round trip" {
+    let center = GeoCoord.new(35.6595, 139.7005)
+    let pts = [
+        GeoCoord.new(35.6620, 139.7040),
+        GeoCoord.new(35.6550, 139.6960),
+        GeoCoord.new(35.6595, 139.7005),
+    ]
+    for p in pts {
+        let (e, n) = project_m(center, p)
+        let back = unproject_m(center, e, n)
+        assert std.f64.abs(back.lat - p.lat) < 1e-7
+        assert std.f64.abs(back.lon - p.lon) < 1e-7
+    }
+    let (wx, wy) = latlon_to_world_px(center, 15u32)
+    let back_w = world_px_to_latlon(wx, wy, 15u32)
+    assert std.f64.abs(back_w.lat - center.lat) < 1e-5
+    assert std.f64.abs(back_w.lon - center.lon) < 1e-5
+}
+
+test "verifier passes valid cube" {
+    let m = make_unit_cube(0.0, 0.0, 0.0, 10.0)
+    let r = verify_mesh(m, PrinterProfile.default())
+    assert r.passed
+    assert r.watertight
+    assert r.manifold_edges
+    assert r.manifold_vertices
+    assert r.single_shell
+    assert r.euler_char == 2
+    assert std.f64.abs(r.signed_volume_mm3 - 1000.0) < 0.01
+}
+
+test "verifier detects hole, non-manifold edge, flipped winding, floating shell, and overhang" {
+    let prof = PrinterProfile.default()
+
+    // Hole: remove one triangle.
+    let holed = make_unit_cube(0.0, 0.0, 0.0, 10.0)
+    let _ = holed.tris.pop() catch { _ => Tri { a: 0u32, b: 0u32, c: 0u32 } }
+    let rh = verify_mesh(holed, prof)
+    assert !rh.watertight
+    assert rh.boundary_edges == 3u64
+    assert !rh.passed
+
+    // Non-manifold edge: attach extra triangle along edge (0,1).
+    let nm = make_unit_cube(0.0, 0.0, 0.0, 10.0)
+    nm.vertices.push(Vec3f.new(5.0, -5.0, 0.0))
+    nm.tris.push(Tri { a: 0u32, b: 1u32, c: 8u32 })
+    let rnm = verify_mesh(nm, prof)
+    assert !rnm.manifold_edges
+    assert rnm.non_manifold_edges >= 1u64
+    assert !rnm.passed
+
+    // Flipped winding: swap b and c on all faces -> negative volume.
+    let inv = make_unit_cube(0.0, 0.0, 0.0, 10.0)
+    for t in mut inv.tris {
+        let tmp = t.b
+        t.b = t.c
+        t.c = tmp
+    }
+    let ri = verify_mesh(inv, prof)
+    assert !ri.positive_volume
+    assert ri.signed_volume_mm3 < 0.0
+    assert !ri.passed
+
+    // Two disconnected shells (floating cube).
+    let two = make_unit_cube(0.0, 0.0, 0.0, 10.0)
+    let base_v = two.vertices.len().to_u32()
+    let c2 = make_unit_cube(20.0, 0.0, 5.0, 5.0)
+    for v in c2.vertices {
+        two.vertices.push(v)
+    }
+    for t in c2.tris {
+        two.tris.push(Tri { a: t.a + base_v, b: t.b + base_v, c: t.c + base_v })
+    }
+    let r2 = verify_mesh(two, prof)
+    assert r2.shell_count == 2u64
+    assert !r2.single_shell
+    assert r2.overhang_tris >= 2u64
+    assert !r2.passed
+}
+
+test "checkerboard pinch sanitizer resolves hostile 2x2 patterns" {
+    // Connected 2x2 pinch: two 2x2 high blocks sharing a diagonal saddle inside a connected base.
+    let hf = Heightfield.new(8u64, 8u64, 1.0, 0.2)
+    for y in 1u64..7u64 {
+        for x in 1u64..7u64 {
+            hf.set_cell(x, y, 6u16, .Land)
+        }
+    }
+    hf.set_cell(2u64, 2u64, 12u16, .Building)
+    hf.set_cell(3u64, 2u64, 12u16, .Building)
+    hf.set_cell(2u64, 3u64, 12u16, .Building)
+    hf.set_cell(3u64, 3u64, 12u16, .Building)
+    hf.set_cell(4u64, 4u64, 14u16, .Building)
+    hf.set_cell(5u64, 4u64, 14u16, .Building)
+    hf.set_cell(4u64, 5u64, 14u16, .Building)
+    hf.set_cell(5u64, 5u64, 14u16, .Building)
+    assert count_checkerboard_pinches(hf) > 0u64
+    let stats = sanitize_heightfield(mut hf, PrinterProfile.default())
+    assert stats.resolved_pinches > 0u64
+    assert count_checkerboard_pinches(hf) == 0u64
+    let m = mesh_heightfield(hf)
+    let r = verify_mesh(m, PrinterProfile.default())
+    assert r.passed
+    assert r.watertight
+    assert r.manifold_edges
+    assert r.manifold_vertices
+    assert r.single_shell
+    assert r.overhang_tris == 0u64
+}
+
+test "property: random sanitized heightfields always mesh into manifold watertight solids" {
+    verify.property(.{ name: "heightfield_manifold", seed: 42u64, trials: 120u64 }) { mut t =>
+        let w = t.uint_span(4u64, 14u64)
+        let h = t.uint_span(4u64, 14u64)
+        let prof = PrinterProfile.default()
+        let hf = Heightfield.new(w, h, 0.5, prof.layer_height_mm)
+        let mode = t.pick(3u64)
+        let cx = w.to_f64() * 0.5
+        let cy = h.to_f64() * 0.5
+        let max_r = std.f64.min(cx, cy)
+        for y in 0u64..h {
+            for x in 0u64..w {
+                let inside = if mode == 0u64 {
+                    t.pick(10u64) >= 3u64
+                } else if mode == 1u64 {
+                    let dx = x.to_f64() + 0.5 - cx
+                    let dy = y.to_f64() + 0.5 - cy
+                    (dx * dx + dy * dy) <= max_r * max_r
+                } else {
+                    true
+                }
+                if inside {
+                    let lvl = t.uint_span(1u64, 24u64).to_u16()
+                    hf.set_cell(x, y, lvl, .Building)
+                }
+            }
+        }
+        // Guarantee at least one occupied cell.
+        hf.set_cell(w / 2u64, h / 2u64, 10u16, .Land)
+        let _ = sanitize_heightfield(mut hf, prof)
+        if count_checkerboard_pinches(hf) != 0u64 {
+            return false
+        }
+        let m = mesh_heightfield(hf)
+        let r = verify_mesh(m, prof)
+        r.watertight && r.manifold_edges && r.manifold_vertices
+            && r.degenerate_tris == 0u64 && r.positive_volume
+            && r.single_shell && r.overhang_tris == 0u64 && r.grounded
+    }
+}
+
+test "binary STL round trip preserves manifoldness and bounds" {
+    let m = make_unit_cube(0.0, 0.0, 0.0, 25.0)
+    let bytes = encode_binary_stl(m, "MapTo3D unit test")
+    assert bytes.len() == 84u64 + 12u64 * 50u64
+    let decoded = decode_stl(bytes.view_of())?
+    assert decoded.tris.len() == m.tris.len()
+    let r = verify_mesh(decoded, PrinterProfile.default())
+    assert r.passed
+    assert std.f64.abs(r.signed_volume_mm3 - 15625.0) < 0.1
+}
+
+test "ASCII STL decoder parses triangles" {
+    let ascii = "solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 0\nendloop\nendfacet\nendsolid tri\n"
+    let m = decode_stl(std.bytes.of_str(ascii).view_of())?
+    assert m.tris.len() == 1u64
+    assert m.vertices.len() == 3u64
+}
+
+test "end-to-end Overpass JSON fixture builds DFM-passing STL" {
+    let fixture = r#"{
+        "elements": [
+            {"type":"node","id":1,"lat":35.6590,"lon":139.7000},
+            {"type":"node","id":2,"lat":35.6590,"lon":139.7010},
+            {"type":"node","id":3,"lat":35.6600,"lon":139.7010},
+            {"type":"node","id":4,"lat":35.6600,"lon":139.7000},
+            {"type":"node","id":5,"lat":35.6592,"lon":139.7002},
+            {"type":"node","id":6,"lat":35.6592,"lon":139.7008},
+            {"type":"node","id":7,"lat":35.6598,"lon":139.7008},
+            {"type":"node","id":8,"lat":35.6598,"lon":139.7002},
+            {"type":"node","id":10,"lat":35.6575,"lon":139.6980},
+            {"type":"node","id":11,"lat":35.6615,"lon":139.7025},
+            {"type":"node","id":12,"lat":35.6580,"lon":139.6975},
+            {"type":"node","id":13,"lat":35.6580,"lon":139.7030},
+            {"type":"node","id":14,"lat":35.6586,"lon":139.7030},
+            {"type":"node","id":15,"lat":35.6586,"lon":139.6975},
+            {"type":"way","id":100,"nodes":[1,2,3,4,1]},
+            {"type":"way","id":101,"nodes":[5,6,7,8,5]},
+            {"type":"relation","id":200,"tags":{"type":"multipolygon","building":"yes","building:levels":"10"},
+             "members":[{"type":"way","ref":100,"role":"outer"},{"type":"way","ref":101,"role":"inner"}]},
+            {"type":"way","id":102,"nodes":[10,11],"tags":{"highway":"primary"}},
+            {"type":"way","id":103,"nodes":[12,13,14,15,12],"tags":{"natural":"water"}}
+        ]
+    }"#
+    let map = parse_overpass_json(fixture)?
+    assert map.buildings.len() == 1u64
+    assert map.buildings[0].holes.len() == 1u64
+    assert map.roads.len() == 1u64
+    assert map.water_polys.len() == 1u64
+
+    let cfg = BuildConfig {
+        center: GeoCoord.new(35.6595, 139.7005)
+        radius_m: 350.0
+        size_mm: 80.0
+        cell_mm: 0.50
+        shape: .Rounded
+        title: "SHIBUYA"
+        ..BuildConfig {}
+    }
+    cfg.validate()?
+    let (hf, plan, _) = build_heightfield(map, cfg)
+    let _ = sanitize_heightfield(mut hf, cfg.profile)
+    assert count_checkerboard_pinches(hf) == 0u64
+    assert plan.bands.len() >= 5u64
+    let mesh = mesh_heightfield(hf)
+    let stl_bytes = encode_binary_stl(mesh, "fixture")
+    let decoded = decode_stl(stl_bytes.view_of())?
+    let report = verify_mesh(decoded, cfg.profile)
+    assert report.passed
+    assert report.watertight
+    assert report.manifold_edges
+    assert report.manifold_vertices
+    assert report.single_shell
+    assert report.overhang_tris == 0u64
+    assert report.grounded
+    assert report.layer_aligned
+}
+
+test "demo map builds cleanly for all plaque shapes" {
+    let center = GeoCoord.new(40.7580, -73.9855)
+    let map = sample_demo_map(center)
+    let shapes: [PlaqueShape; 3] = [.Rect, .Rounded, .Circle]
+    for sh in shapes {
+        let cfg = BuildConfig {
+            center
+            radius_m: 420.0
+            size_mm: 80.0
+            cell_mm: 0.55
+            shape: sh
+            title: "DEMO"
+            ..BuildConfig {}
+        }
+        let (hf, plan, _) = build_heightfield(map, cfg)
+        let _ = sanitize_heightfield(mut hf, cfg.profile)
+        assert count_checkerboard_pinches(hf) == 0u64
+        let mesh = mesh_heightfield(hf)
+        let r = verify_mesh(mesh, cfg.profile)
+        if !r.passed {
+            let _ = dbg(format_report(r, .None))
+            for pe in r.problem_edges {
+                let _ = dbg("EDGE (${pe.0.x}, ${pe.0.y}, ${pe.0.z}) -> (${pe.1.x}, ${pe.1.y}, ${pe.1.z})")
+            }
+        }
+        assert r.passed
+        assert plan.total_layers > 0u16
+    }
+}
+
+test "font layout enforces printable stroke width" {
+    let layout = layout_title("TOKYO 2026", 80.0, 9.0, 0.6)
+    assert layout is .Some(_)
+    if layout is .Some(l) {
+        assert l.segments.len() > 10u64
+        assert l.stroke_mm >= 0.55
+        assert l.width_mm <= 80.01
+    }
+    assert layout_title("", 80.0, 9.0, 0.6) is .None
+}

@@ -1,0 +1,52 @@
+namespace mapdata
+
+pub const TILE_TTL_S: u64 = 1209600u64 // 14 days
+
+/// Web Mercator slippy tile coordinate.
+@derive(Copy, Eq, Hash, Show)
+pub struct TileCoord {
+    pub z: u32
+    pub x: u32
+    pub y: u32
+}
+
+/// Decoded 256x256 RGBA8 raster map tile.
+pub struct DecodedTile {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+/// Fetches an OpenStreetMap slippy tile PNG (with disk caching) and decodes it to RGBA8 via `pkg/image`.
+pub fn fetch_osm_tile(tile: TileCoord, opts: FetchOpts) -> DecodedTile needs { MapHttp, MapCache } fails { MapIoError } {
+    let key = "tiles/${tile.z}_${tile.x}_${tile.y}.png"
+    let raw_bytes: Vec<u8> = []
+    let hit = false
+    if opts.use_cache && !opts.refresh {
+        if MapCache.read(key, TILE_TTL_S, opts.offline) is .Some(cached) {
+            raw_bytes = move cached
+            hit = true
+        }
+    }
+    if !hit {
+        if opts.offline {
+            fail MapIoError.OfflineMiss { msg: "tile ${tile.z}/${tile.x}/${tile.y} not cached" }
+        }
+        let url = "https://tile.openstreetmap.org/${tile.z}/${tile.x}/${tile.y}.png"
+        let resp = MapHttp.get_bytes(url, DEFAULT_USER_AGENT, std.num.min<u64>(opts.timeout_s, 12u64))?
+        if resp.status == 429u64 {
+            fail MapIoError.RateLimited { msg: "tile server rate limited (429)" }
+        }
+        if resp.status < 200u64 || resp.status >= 300u64 {
+            fail MapIoError.HttpStatus { status: resp.status, msg: "tile HTTP ${resp.status}" }
+        }
+        if opts.use_cache {
+            MapCache.write(key, resp.body.view_of())
+        }
+        raw_bytes = move resp.body
+    }
+    let img = image.decode(raw_bytes.view_of(), image.Caps {}) catch { e =>
+        fail MapIoError.DecodeError { msg: "tile PNG decode failed: $e" }
+    }
+    DecodedTile { w: img.w, h: img.h, rgba: move img.pixels }
+}

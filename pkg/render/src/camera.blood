@@ -1,0 +1,80 @@
+namespace render
+
+/// Right-handed Z-up orbit camera for inspecting 3D printable map plaques.
+@derive(Copy, Eq)
+pub struct OrbitCamera {
+    pub target: math.Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub distance: f32
+    pub fov_y: f32
+}
+
+pub fn OrbitCamera.fit_bounds(b: core.MeshBounds) -> OrbitCamera {
+    let cx = (b.min_x + b.max_x) * 0.5
+    let cy = (b.min_y + b.max_y) * 0.5
+    let cz = (b.min_z + b.max_z) * 0.5
+    let sx = std.f32.max(10.0, b.size_x())
+    let sy = std.f32.max(10.0, b.size_y())
+    let sz = std.f32.max(4.0, b.size_z())
+    let diag = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+    OrbitCamera {
+        target: math.Vec3.new(cx, cy, cz)
+        yaw: -0.72
+        pitch: 0.68
+        distance: diag * 1.18
+        fov_y: 0.72
+    }
+}
+
+pub fn OrbitCamera.preset_iso(mut c: OrbitCamera) {
+    c.yaw = -0.72
+    c.pitch = 0.68
+}
+
+pub fn OrbitCamera.preset_top(mut c: OrbitCamera) {
+    c.yaw = 0.0
+    c.pitch = 1.48
+}
+
+pub fn OrbitCamera.preset_front(mut c: OrbitCamera) {
+    c.yaw = -std.f32.HALF_PI
+    c.pitch = 0.24
+}
+
+pub fn OrbitCamera.orbit(mut c: OrbitCamera, dx_px: f32, dy_px: f32) {
+    c.yaw = c.yaw - dx_px * 0.008
+    c.pitch = std.f32.clamp(c.pitch + dy_px * 0.008, 0.06, 1.52)
+}
+
+pub fn OrbitCamera.pan(mut c: OrbitCamera, dx_px: f32, dy_px: f32) {
+    let scale = c.distance * 0.0018
+    let forward = math.Vec3.new(-std.f32.cos(c.pitch) * std.f32.cos(c.yaw), -std.f32.cos(c.pitch) * std.f32.sin(c.yaw), -std.f32.sin(c.pitch))
+    let up_world = math.Vec3.new(0.0, 0.0, 1.0)
+    let right = forward.cross(up_world).normalize_or_zero()
+    let up = right.cross(forward).normalize_or_zero()
+    c.target = c.target.sub(right.scale(dx_px * scale)).add(up.scale(dy_px * scale))
+}
+
+pub fn OrbitCamera.zoom(mut c: OrbitCamera, delta: f32) {
+    let factor = std.f32.exp(-delta * 0.12)
+    c.distance = std.f32.clamp(c.distance * factor, 18.0, 900.0)
+}
+
+pub fn OrbitCamera.eye(c: OrbitCamera) -> math.Vec3 {
+    let cp = std.f32.cos(c.pitch)
+    let sp = std.f32.sin(c.pitch)
+    let ex = c.target.x + c.distance * cp * std.f32.cos(c.yaw)
+    let ey = c.target.y + c.distance * cp * std.f32.sin(c.yaw)
+    let ez = c.target.z + c.distance * sp
+    math.Vec3.new(ex, ey, ez)
+}
+
+pub fn OrbitCamera.view_proj(c: OrbitCamera, aspect: f32) -> math.Mat4 {
+    let eye = c.eye()
+    let view = math.Mat4.look_at_rh(eye, c.target, math.Vec3.new(0.0, 0.0, 1.0))
+    let z_near = std.f32.max(1.0, c.distance * 0.02)
+    let z_far = c.distance * 6.0 + 200.0
+    let proj = math.Mat4.perspective_rh_zo(c.fov_y, std.f32.max(0.2, aspect), z_near, z_far)
+    proj.mul(view)
+}

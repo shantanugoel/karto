@@ -1,0 +1,469 @@
+namespace core
+
+/// Quantized 2.5D discrete heightfield representing a printable map plaque.
+/// Every cell `(x, y)` stores an exact integer layer count `layers[y * width + x]`.
+pub struct Heightfield {
+    pub width: u64
+    pub height: u64
+    pub cell_mm: f64
+    pub layer_height_mm: f64
+    pub layers: Vec<u16>
+    pub kinds: Vec<u8>
+}
+
+pub fn Heightfield.new(width: u64, height: u64, cell_mm: f64, layer_height_mm: f64) -> Heightfield {
+    let n = width * height
+    Heightfield {
+        width
+        height
+        cell_mm
+        layer_height_mm
+        layers: Vec.filled<u16>(n, 0u16)
+        kinds: Vec.filled<u8>(n, 0u8)
+    }
+}
+
+pub fn Heightfield.get_layer(hf: Heightfield, x: u64, y: u64) -> u16 {
+    if x >= hf.width || y >= hf.height { return 0u16 }
+    hf.layers[y * hf.width + x]
+}
+
+pub fn Heightfield.set_cell(mut hf: Heightfield, x: u64, y: u64, layer: u16, kind: FeatureKind) {
+    if x >= hf.width || y >= hf.height { return }
+    let idx = y * hf.width + x
+    hf.layers[idx] = layer
+    hf.kinds[idx] = kind.to_u8()
+}
+
+pub fn Heightfield.max_layer(hf: Heightfield) -> u16 {
+    let m: u16 = 0u16
+    for l in hf.layers {
+        if l > m { m = l }
+    }
+    m
+}
+
+/// Converts millimeters to exact integer layer count (minimum `1` for positive `mm`).
+pub fn mm_to_layers(mm: f64, layer_height_mm: f64) -> u16 {
+    if !std.f64.is_finite(mm) || mm <= 0.0 { return 0u16 }
+    let v = std.f64.ceil(mm / layer_height_mm)
+    std.f64.clamp(v, 1.0, 65000.0).to_u16()
+}
+
+/// Computes an effective cell size so the grid stays crisp and fast to mesh.
+pub fn effective_cell_mm(size_mm: f64, requested_cell_mm: f64) -> f64 {
+    let req = if std.f64.is_finite(requested_cell_mm) && requested_cell_mm > 0.05 { requested_cell_mm } else { 0.35 }
+    let min_for_cap = size_mm / 380.0
+    let max_for_detail = size_mm / 160.0
+    std.f64.clamp(req, std.f64.max(0.18, min_for_cap), std.f64.max(0.30, max_for_detail))
+}
+
+priv fn inside_plaque_shape(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueShape) -> bool {
+    let half = size_mm * 0.5
+    let dx = std.f64.abs(x_mm - half)
+    let dy = std.f64.abs(y_mm - half)
+    if dx > half || dy > half { return false }
+    match shape {
+        .Rect => true
+        .Circle => (dx * dx + dy * dy) <= (half * half)
+        .Rounded => {
+            let r = size_mm * 0.08
+            let inner = half - r
+            if dx <= inner || dy <= inner {
+                true
+            } else {
+                let cx = dx - inner
+                let cy = dy - inner
+                (cx * cx + cy * cy) <= (r * r)
+            }
+        }
+    }
+}
+
+priv fn inside_inner_map(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueShape, frame_mm: f64, banner_h_mm: f64) -> bool {
+    let half = size_mm * 0.5
+    let inner_r = std.f64.max(5.0, half - frame_mm)
+    let dx = std.f64.abs(x_mm - half)
+    let dy = std.f64.abs(y_mm - half)
+    match shape {
+        .Circle => (dx * dx + dy * dy) <= (inner_r * inner_r)
+        .Rect => {
+            x_mm >= frame_mm && x_mm <= size_mm - frame_mm && y_mm >= frame_mm + banner_h_mm && y_mm <= size_mm - frame_mm
+        }
+        .Rounded => {
+            if y_mm < frame_mm + banner_h_mm || y_mm > size_mm - frame_mm || x_mm < frame_mm || x_mm > size_mm - frame_mm {
+                return false
+            }
+            let r = std.f64.max(1.0, size_mm * 0.08 - frame_mm)
+            let corner_inner = half - frame_mm - r
+            if dx <= corner_inner || dy <= corner_inner {
+                true
+            } else {
+                let cx = dx - corner_inner
+                let cy = dy - corner_inner
+                (cx * cx + cy * cy) <= (r * r)
+            }
+        }
+    }
+}
+
+priv fn point_in_ring(px: f64, py: f64, ring: [(f64, f64)]) -> bool {
+    let n = ring.len()
+    if n < 3u64 { return false }
+    let inside = false
+    let j = n - 1u64
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[j]
+        let cond = (a.1 > py) != (b.1 > py)
+        if cond {
+            let x_int = (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0
+            if px < x_int {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn project_ring(center: GeoCoord, radius_m: f64, map_w_mm: f64, map_h_mm: f64, ox_mm: f64, oy_mm: f64, ring: [GeoCoord]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity<(f64, f64)>(ring.len())
+    let scale = std.f64.max(map_w_mm, map_h_mm) / (2.0 * radius_m)
+    let cx = ox_mm + map_w_mm * 0.5
+    let cy = oy_mm + map_h_mm * 0.5
+    for c in ring {
+        let (east, north) = project_m(center, c)
+        out.push((cx + east * scale, cy + north * scale))
+    }
+    out
+}
+
+priv fn dist_sq_point_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-12 {
+        let ex = px - ax
+        let ey = py - ay
+        return ex * ex + ey * ey
+    }
+    let t = std.f64.clamp(((px - ax) * dx + (py - ay) * dy) / len_sq, 0.0, 1.0)
+    let qx = ax + t * dx
+    let qy = ay + t * dy
+    let ex = px - qx
+    let ey = py - qy
+    ex * ex + ey * ey
+}
+
+priv fn rasterize_poly(
+    mut hf: Heightfield,
+    allowed: [bool],
+    outer: [(f64, f64)],
+    holes: [Vec<(f64, f64)>],
+    layer: u16,
+    kind: FeatureKind,
+    only_if_above: bool,
+) {
+    if outer.len() < 3u64 { return }
+    let min_x = outer[0].0
+    let max_x = outer[0].0
+    let min_y = outer[0].1
+    let max_y = outer[0].1
+    for p in outer {
+        if p.0 < min_x { min_x = p.0 }
+        if p.0 > max_x { max_x = p.0 }
+        if p.1 < min_y { min_y = p.1 }
+        if p.1 > max_y { max_y = p.1 }
+    }
+    let x0 = std.f64.clamp(std.f64.floor(min_x / hf.cell_mm), 0.0, (hf.width - 1u64).to_f64()).to_u64()
+    let x1 = std.f64.clamp(std.f64.ceil(max_x / hf.cell_mm), 0.0, (hf.width - 1u64).to_f64()).to_u64()
+    let y0 = std.f64.clamp(std.f64.floor(min_y / hf.cell_mm), 0.0, (hf.height - 1u64).to_f64()).to_u64()
+    let y1 = std.f64.clamp(std.f64.ceil(max_y / hf.cell_mm), 0.0, (hf.height - 1u64).to_f64()).to_u64()
+    let kv = kind.to_u8()
+    for y in y0..=y1 {
+        let py = (y.to_f64() + 0.5) * hf.cell_mm
+        let row = y * hf.width
+        for x in x0..=x1 {
+            let idx = row + x
+            if !allowed[idx] { continue }
+            let px = (x.to_f64() + 0.5) * hf.cell_mm
+            if !point_in_ring(px, py, outer) { continue }
+            let in_hole = false
+            for h in holes {
+                if point_in_ring(px, py, h.view_of()) {
+                    in_hole = true
+                    break
+                }
+            }
+            if in_hole { continue }
+            if only_if_above {
+                if layer > hf.layers[idx] {
+                    hf.layers[idx] = layer
+                    hf.kinds[idx] = kv
+                }
+            } else {
+                hf.layers[idx] = layer
+                hf.kinds[idx] = kv
+            }
+        }
+    }
+}
+
+priv fn rasterize_segment(
+    mut hf: Heightfield,
+    allowed: [bool],
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    radius_mm: f64,
+    layer: u16,
+    kind: FeatureKind,
+    only_if_above: bool,
+) {
+    let r_sq = radius_mm * radius_mm
+    let min_x = std.f64.min(ax, bx) - radius_mm
+    let max_x = std.f64.max(ax, bx) + radius_mm
+    let min_y = std.f64.min(ay, by) - radius_mm
+    let max_y = std.f64.max(ay, by) + radius_mm
+    let x0 = std.f64.clamp(std.f64.floor(min_x / hf.cell_mm), 0.0, (hf.width - 1u64).to_f64()).to_u64()
+    let x1 = std.f64.clamp(std.f64.ceil(max_x / hf.cell_mm), 0.0, (hf.width - 1u64).to_f64()).to_u64()
+    let y0 = std.f64.clamp(std.f64.floor(min_y / hf.cell_mm), 0.0, (hf.height - 1u64).to_f64()).to_u64()
+    let y1 = std.f64.clamp(std.f64.ceil(max_y / hf.cell_mm), 0.0, (hf.height - 1u64).to_f64()).to_u64()
+    let kv = kind.to_u8()
+    for y in y0..=y1 {
+        let py = (y.to_f64() + 0.5) * hf.cell_mm
+        let row = y * hf.width
+        for x in x0..=x1 {
+            let idx = row + x
+            if !allowed[idx] { continue }
+            let px = (x.to_f64() + 0.5) * hf.cell_mm
+            if dist_sq_point_seg(px, py, ax, ay, bx, by) <= r_sq {
+                if only_if_above {
+                    if layer > hf.layers[idx] {
+                        hf.layers[idx] = layer
+                        hf.kinds[idx] = kv
+                    }
+                } else {
+                    hf.layers[idx] = layer
+                    hf.kinds[idx] = kv
+                }
+            }
+        }
+    }
+}
+
+/// Builds a layer-quantized heightfield, its matching multi-color swap plan, and any DFM warnings.
+pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSwapPlan, Vec<str>) {
+    let warnings: Vec<str> = []
+    let lh = cfg.profile.layer_height_mm
+    let cell_mm = effective_cell_mm(cfg.size_mm, cfg.cell_mm)
+    let dim = std.f64.max(32.0, std.f64.ceil(cfg.size_mm / cell_mm)).to_u64()
+    let actual_size = dim.to_f64() * cell_mm
+    let hf = Heightfield.new(dim, dim, cell_mm, lh)
+
+    let rel = std.num.max<u16>(cfg.profile.min_relief_layers, 1u16)
+    let water_l = std.num.max<u16>(mm_to_layers(cfg.profile.min_base_mm, lh), 4u16)
+    let land_l = water_l + rel
+    let park_l = land_l + rel
+    let road_l = park_l + rel
+    let bldg_base_l = road_l + rel
+    let frame_extra_l = std.num.max<u16>(mm_to_layers(cfg.frame_extra_mm, lh), rel)
+    let frame_l = bldg_base_l + frame_extra_l
+    let label_l = frame_l + rel
+    let max_bldg_l = std.num.max<u16>(mm_to_layers(cfg.max_height_mm, lh), bldg_base_l + rel * 2u16)
+
+    let want_title = cfg.title.trim().len() > 0 && !(cfg.shape is .Circle)
+    let banner_h_mm = if want_title { std.f64.clamp(actual_size * 0.11, 8.5, 13.5) } else { 0.0 }
+    if cfg.title.trim().len() > 0 && (cfg.shape is .Circle) {
+        warnings.push("Title label omitted on circular plaque shape; switch to Rect or Rounded to emboss title.")
+    }
+    let frame_mm = std.f64.max(cfg.frame_width_mm, cfg.profile.min_feature_mm * 2.0)
+
+    let n_cells = dim * dim
+    let mask_plaque = Vec.filled<bool>(n_cells, false)
+    let mask_inner = Vec.filled<bool>(n_cells, false)
+    let mask_banner = Vec.filled<bool>(n_cells, false)
+
+    for y in 0u64..dim {
+        let py = (y.to_f64() + 0.5) * cell_mm
+        let row = y * dim
+        for x in 0u64..dim {
+            let px = (x.to_f64() + 0.5) * cell_mm
+            let idx = row + x
+            if inside_plaque_shape(px, py, actual_size, cfg.shape) {
+                mask_plaque[idx] = true
+                if inside_inner_map(px, py, actual_size, cfg.shape, frame_mm, banner_h_mm) {
+                    mask_inner[idx] = true
+                    hf.layers[idx] = land_l
+                    hf.kinds[idx] = FeatureKind.Land.to_u8()
+                } else if want_title && py >= frame_mm && py < frame_mm + banner_h_mm && px >= frame_mm && px <= actual_size - frame_mm {
+                    mask_banner[idx] = true
+                    hf.layers[idx] = frame_l
+                    hf.kinds[idx] = FeatureKind.Frame.to_u8()
+                } else {
+                    hf.layers[idx] = frame_l
+                    hf.kinds[idx] = FeatureKind.Frame.to_u8()
+                }
+            }
+        }
+    }
+
+    let ox = frame_mm
+    let oy = frame_mm + banner_h_mm
+    let map_w = std.f64.max(10.0, actual_size - frame_mm * 2.0)
+    let map_h = std.f64.max(10.0, actual_size - frame_mm * 2.0 - banner_h_mm)
+    let scale_mm_per_m = std.f64.max(map_w, map_h) / (2.0 * cfg.radius_m)
+    let min_feat_r = std.f64.max(cfg.profile.min_feature_mm * 0.5, cell_mm * 0.65)
+
+    // 1. Water bodies (recessed below land level so rivers/lakes read crisply).
+    for poly in map.water_polys {
+        let outer_p = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, poly.outer.view_of())
+        let holes_p: Vec<Vec<(f64, f64)>> = []
+        for hr in poly.holes {
+            holes_p.push(project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, hr.view_of()))
+        }
+        rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), water_l, .Water, false)
+    }
+    for ww in map.waterways {
+        let pts = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, ww.points.view_of())
+        let r_mm = std.f64.max(ww.width_m * 0.5 * scale_mm_per_m, min_feat_r)
+        for i in 1u64..pts.len() {
+            let a = pts[i - 1u64]
+            let b = pts[i]
+            rasterize_segment(mut hf, mask_inner.view_of(), a.0, a.1, b.0, b.1, r_mm, water_l, .Water, false)
+        }
+    }
+
+    // 2. Parks and green spaces.
+    for poly in map.parks {
+        let outer_p = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, poly.outer.view_of())
+        let holes_p: Vec<Vec<(f64, f64)>> = []
+        for hr in poly.holes {
+            holes_p.push(project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, hr.view_of()))
+        }
+        rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), park_l, .Park, false)
+    }
+
+    // 3. Roads (major + minor, guaranteed printable width >= min_feature_mm).
+    for road in map.roads {
+        let pts = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, road.points.view_of())
+        let r_mm = std.f64.max(road.width_m * 0.5 * scale_mm_per_m, min_feat_r)
+        let kind: FeatureKind = if road.major { .RoadMajor } else { .RoadMinor }
+        for i in 1u64..pts.len() {
+            let a = pts[i - 1u64]
+            let b = pts[i]
+            rasterize_segment(mut hf, mask_inner.view_of(), a.0, a.1, b.0, b.1, r_mm, road_l, kind, true)
+        }
+    }
+
+    // 4. Buildings (scaled from real heights, starting at bldg_base_l so every building pops above roads).
+    let bldg_scale = std.f64.clamp(cfg.building_scale, 0.2, 5.0)
+    let span_mm = std.f64.max(1.0, cfg.max_height_mm - bldg_base_l.to_f64() * lh)
+    for b in map.buildings {
+        let outer_p = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, b.outer.view_of())
+        let holes_p: Vec<Vec<(f64, f64)>> = []
+        for hr in b.holes {
+            holes_p.push(project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, hr.view_of()))
+        }
+        let raw_mm = b.height_m * scale_mm_per_m * 1.65 * bldg_scale
+        let clamped_extra = std.f64.clamp(raw_mm, lh * rel.to_f64(), span_mm)
+        let top_l = std.num.min<u16>(bldg_base_l + mm_to_layers(clamped_extra, lh), max_bldg_l)
+        rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), top_l, .Building, true)
+    }
+
+    // 5. Optional embossed title text inside the banner strip.
+    if want_title {
+        let avail_w = std.f64.max(10.0, actual_size - frame_mm * 2.0 - 4.0)
+        let avail_h = std.f64.max(3.0, banner_h_mm - 2.6)
+        if layout_title(cfg.title, avail_w, avail_h, cfg.profile.min_feature_mm * 0.75) is .Some(layout) {
+            if layout.truncated {
+                warnings.push("Title was shortened to keep embossed strokes printable.")
+            }
+            let tx = (actual_size - layout.width_mm) * 0.5
+            let ty = frame_mm + (banner_h_mm - layout.height_mm) * 0.5
+            let sr = std.f64.max(layout.stroke_mm * 0.5, cell_mm * 0.6)
+            for seg in layout.segments {
+                rasterize_segment(
+                    mut hf,
+                    mask_banner.view_of(),
+                    tx + seg.x0,
+                    ty + seg.y0,
+                    tx + seg.x1,
+                    ty + seg.y1,
+                    sr,
+                    label_l,
+                    .Label,
+                    true,
+                )
+            }
+        } else {
+            warnings.push("Title could not fit at printable stroke size; omitted.")
+        }
+    }
+
+    let _ = mask_plaque
+
+    // Build LayerSwapPlan aligned exactly to the quantized Z bands.
+    let (c_water, c_land, c_park, c_road, c_bldg, c_frame) = cfg.theme.band_colors()
+    let peak_l = std.num.max<u16>(hf.max_layer(), label_l)
+    let bands: Vec<SwapBand> = [
+        SwapBand {
+            name: "Water / Base"
+            start_layer: 1u16
+            end_layer: water_l
+            start_z_mm: 0.0
+            end_z_mm: water_l.to_f64() * lh
+            rgb: c_water
+        },
+        SwapBand {
+            name: "Land"
+            start_layer: water_l + 1u16
+            end_layer: land_l
+            start_z_mm: water_l.to_f64() * lh
+            end_z_mm: land_l.to_f64() * lh
+            rgb: c_land
+        },
+        SwapBand {
+            name: "Parks"
+            start_layer: land_l + 1u16
+            end_layer: park_l
+            start_z_mm: land_l.to_f64() * lh
+            end_z_mm: park_l.to_f64() * lh
+            rgb: c_park
+        },
+        SwapBand {
+            name: "Roads"
+            start_layer: park_l + 1u16
+            end_layer: road_l
+            start_z_mm: park_l.to_f64() * lh
+            end_z_mm: road_l.to_f64() * lh
+            rgb: c_road
+        },
+        SwapBand {
+            name: "Base Buildings & Frame"
+            start_layer: road_l + 1u16
+            end_layer: frame_l
+            start_z_mm: road_l.to_f64() * lh
+            end_z_mm: frame_l.to_f64() * lh
+            rgb: c_frame
+        },
+    ]
+    if peak_l > frame_l {
+        bands.push(SwapBand {
+            name: "Title & Skyline"
+            start_layer: frame_l + 1u16
+            end_layer: peak_l
+            start_z_mm: frame_l.to_f64() * lh
+            end_z_mm: peak_l.to_f64() * lh
+            rgb: c_bldg
+        })
+    }
+    let plan = LayerSwapPlan {
+        layer_height_mm: lh
+        total_layers: peak_l
+        bands: move bands
+    }
+    (move hf, move plan, move warnings)
+}

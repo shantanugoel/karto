@@ -1,0 +1,8 @@
+Package {
+    name: "mapdata"
+    caps: [.Fs, .Process, .Env, .Clock]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "image", source: .Blood }
+    ]
+}

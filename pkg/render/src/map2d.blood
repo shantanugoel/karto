@@ -1,0 +1,196 @@
+namespace render
+
+/// A cached 256x256 RGBA8 slippy map tile ready for 2D viewport composition.
+pub struct CachedMapTile {
+    pub z: u32
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+/// Returns the list of `(z, x, y)` OSM tile coordinates covering a `width x height` viewport.
+pub fn visible_tile_coords(width: u64, height: u64, center: core.GeoCoord, zoom: u32) -> Vec<(u32, u32, u32)> {
+    let (cx_w, cy_w) = core.latlon_to_world_px(center, zoom)
+    let left = cx_w - width.to_f64() * 0.5
+    let right = cx_w + width.to_f64() * 0.5
+    let top = cy_w - height.to_f64() * 0.5
+    let bottom = cy_w + height.to_f64() * 0.5
+    let max_tile = std.f64.pow(2.0, zoom.to_f64()).to_i64()
+    let tx0 = std.f64.floor(left / 256.0).to_i64()
+    let tx1 = std.f64.floor(right / 256.0).to_i64()
+    let ty0 = std.num.max<i64>(0, std.f64.floor(top / 256.0).to_i64())
+    let ty1 = std.num.min<i64>(max_tile - 1, std.f64.floor(bottom / 256.0).to_i64())
+    let out: Vec<(u32, u32, u32)> = []
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let wx = ((tx % max_tile) + max_tile) % max_tile
+            out.push((zoom, wx.to_u32(), ty.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn find_tile(tiles: [CachedMapTile], z: u32, x: u32, y: u32) -> Option<view CachedMapTile> from { tiles } {
+    for i in 0u64..tiles.len() {
+        let t = tiles[i]
+        if t.z == z && t.x == x && t.y == y {
+            return .Some(tiles[i])
+        }
+    }
+    .None
+}
+
+priv fn inside_footprint_px(dx: f32, dy: f32, half_px: f32, shape: core.PlaqueShape) -> bool {
+    let ax = std.f32.abs(dx)
+    let ay = std.f32.abs(dy)
+    if ax > half_px || ay > half_px { return false }
+    match shape {
+        .Rect => true
+        .Circle => (dx * dx + dy * dy) <= (half_px * half_px)
+        .Rounded => {
+            let r = half_px * 0.16
+            let inner = half_px - r
+            if ax <= inner || ay <= inner {
+                true
+            } else {
+                let cx = ax - inner
+                let cy = ay - inner
+                (cx * cx + cy * cy) <= (r * r)
+            }
+        }
+    }
+}
+
+/// Renders the interactive 2D map selector viewport with cached OSM tiles, graticule fallback,
+/// dimmed outer vignette, exact print footprint overlay, center crosshair, and scale bar.
+pub fn render_map_viewport(
+    width: u64,
+    height: u64,
+    center: core.GeoCoord,
+    zoom: u32,
+    radius_m: f64,
+    shape: core.PlaqueShape,
+    tiles: [CachedMapTile],
+) -> Framebuffer {
+    let fb = Framebuffer.new(width, height)
+    fb.clear(24u8, 30u8, 40u8, 255u8)
+    if width == 0u64 || height == 0u64 { return fb }
+
+    let (cx_w, cy_w) = core.latlon_to_world_px(center, zoom)
+    let top_left_x = cx_w - width.to_f64() * 0.5
+    let top_left_y = cy_w - height.to_f64() * 0.5
+
+    // Subtle dark cartographic grid fallback across the whole viewport.
+    let grid_step: i64 = 64
+    let gx = ((top_left_x.to_i64() % grid_step) + grid_step) % grid_step
+    let x = -gx
+    while x < width.to_i64() {
+        fb.draw_line_2d(x, 0, x, height.to_i64() - 1, 44u8, 56u8, 72u8, 0.55)
+        x = x + grid_step
+    }
+    let gy = ((top_left_y.to_i64() % grid_step) + grid_step) % grid_step
+    let y = -gy
+    while y < height.to_i64() {
+        fb.draw_line_2d(0, y, width.to_i64() - 1, y, 44u8, 56u8, 72u8, 0.55)
+        y = y + grid_step
+    }
+
+    // Blit all available slippy map tiles at exact Web Mercator pixel offsets.
+    let max_tile = std.f64.pow(2.0, zoom.to_f64()).to_i64()
+    let tx0 = std.f64.floor(top_left_x / 256.0).to_i64()
+    let tx1 = std.f64.floor((top_left_x + width.to_f64()) / 256.0).to_i64()
+    let ty0 = std.num.max<i64>(0, std.f64.floor(top_left_y / 256.0).to_i64())
+    let ty1 = std.num.min<i64>(max_tile - 1, std.f64.floor((top_left_y + height.to_f64()) / 256.0).to_i64())
+
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let wx = ((tx % max_tile) + max_tile) % max_tile
+            if find_tile(tiles, zoom, wx.to_u32(), ty.to_u32()) is .Some(tile) {
+                let dst_x = std.f64.round(tx.to_f64() * 256.0 - top_left_x).to_i64()
+                let dst_y = std.f64.round(ty.to_f64() * 256.0 - top_left_y).to_i64()
+                fb.blit_tile_rgba(dst_x, dst_y, tile.rgba.view_of(), tile.w.to_u64(), tile.h.to_u64())
+            } else {
+                let dst_x = std.f64.round(tx.to_f64() * 256.0 - top_left_x).to_i64()
+                let dst_y = std.f64.round(ty.to_f64() * 256.0 - top_left_y).to_i64()
+                fb.draw_rect_outline(dst_x, dst_y, dst_x + 255, dst_y + 255, 58u8, 72u8, 92u8, 0.35)
+            }
+        }
+    }
+
+    // Selection footprint overlay scaled accurately by ground meters/pixel.
+    let mpp = core.meters_per_pixel(center.lat, zoom)
+    let half_px = std.f32.clamp((radius_m / std.f64.max(0.05, mpp)).to_f32(), 12.0, std.num.min<f32>(width.to_f32(), height.to_f32()) * 0.48)
+    let fcx = width.to_f32() * 0.5
+    let fcy = height.to_f32() * 0.5
+
+    // Dim everything outside the selected 3D plaque footprint so the crop reads instantly.
+    for py in 0u64..height {
+        let dy = py.to_f32() + 0.5 - fcy
+        let row = py * width
+        for px in 0u64..width {
+            let dx = px.to_f32() + 0.5 - fcx
+            if !inside_footprint_px(dx, dy, half_px, shape) {
+                let p = (row + px) * 4u64
+                fb.rgba[p] = (fb.rgba[p].to_f32() * 0.48).to_u8()
+                fb.rgba[p + 1u64] = (fb.rgba[p + 1u64].to_f32() * 0.48).to_u8()
+                fb.rgba[p + 2u64] = (fb.rgba[p + 2u64].to_f32() * 0.54).to_u8()
+            }
+        }
+    }
+
+    // Bright accent border matching the exact plaque shape.
+    let lx = std.f32.round(fcx - half_px).to_i64()
+    let rx = std.f32.round(fcx + half_px).to_i64()
+    let ty_b = std.f32.round(fcy - half_px).to_i64()
+    let by_b = std.f32.round(fcy + half_px).to_i64()
+    match shape {
+        .Rect => fb.draw_rect_outline(lx, ty_b, rx, by_b, 248u8, 128u8, 64u8, 0.95)
+        .Circle => fb.draw_circle_outline(fcx, fcy, half_px, 248u8, 128u8, 64u8, 0.95)
+        .Rounded => {
+            // Rounded-square outline using straight sides + 4 quarter arcs.
+            let cr = half_px * 0.16
+            let cri = std.f32.round(cr).to_i64()
+            fb.draw_thick_line_2d(lx + cri, ty_b, rx - cri, ty_b, 248u8, 128u8, 64u8, 0.95)
+            fb.draw_thick_line_2d(lx + cri, by_b, rx - cri, by_b, 248u8, 128u8, 64u8, 0.95)
+            fb.draw_thick_line_2d(lx, ty_b + cri, lx, by_b - cri, 248u8, 128u8, 64u8, 0.95)
+            fb.draw_thick_line_2d(rx, ty_b + cri, rx, by_b - cri, 248u8, 128u8, 64u8, 0.95)
+            let corners: [(f32, f32, f32); 4] = [
+                (fcx + half_px - cr, fcy - half_px + cr, -std.f32.HALF_PI),
+                (fcx + half_px - cr, fcy + half_px - cr, 0.0),
+                (fcx - half_px + cr, fcy + half_px - cr, std.f32.HALF_PI),
+                (fcx - half_px + cr, fcy - half_px + cr, std.f32.PI),
+            ]
+            for c in corners {
+                for s in 0..10 {
+                    let a0 = c.2 + (s.to_f32() / 10.0) * std.f32.HALF_PI
+                    let a1 = c.2 + ((s + 1).to_f32() / 10.0) * std.f32.HALF_PI
+                    let px0 = std.f32.round(c.0 + std.f32.cos(a0) * cr).to_i64()
+                    let py0 = std.f32.round(c.1 + std.f32.sin(a0) * cr).to_i64()
+                    let px1 = std.f32.round(c.0 + std.f32.cos(a1) * cr).to_i64()
+                    let py1 = std.f32.round(c.1 + std.f32.sin(a1) * cr).to_i64()
+                    fb.draw_thick_line_2d(px0, py0, px1, py1, 248u8, 128u8, 64u8, 0.95)
+                }
+            }
+        }
+    }
+
+    // Center crosshair.
+    let icx = std.f32.round(fcx).to_i64()
+    let icy = std.f32.round(fcy).to_i64()
+    fb.draw_line_2d(icx - 10, icy, icx + 10, icy, 255u8, 255u8, 255u8, 0.85)
+    fb.draw_line_2d(icx, icy - 10, icx, icy + 10, 255u8, 255u8, 255u8, 0.85)
+
+    // Bottom-left scale bar representing 100 m / 200 m / 500 m.
+    let bar_m = if radius_m < 250.0 { 100.0 } else if radius_m < 700.0 { 200.0 } else { 500.0 }
+    let bar_px = std.f64.clamp(bar_m / std.f64.max(0.05, mpp), 24.0, 180.0).to_i64()
+    let bx0: i64 = 18
+    let by0 = height.to_i64() - 18
+    fb.draw_rect_filled(bx0 - 4, by0 - 6, bar_px + 8, 12, 16u8, 20u8, 28u8, 0.72)
+    fb.draw_thick_line_2d(bx0, by0, bx0 + bar_px, by0, 240u8, 244u8, 250u8, 0.95)
+    fb.draw_line_2d(bx0, by0 - 4, bx0, by0 + 2, 240u8, 244u8, 250u8, 0.95)
+    fb.draw_line_2d(bx0 + bar_px, by0 - 4, bx0 + bar_px, by0 + 2, 240u8, 244u8, 250u8, 0.95)
+
+    fb
+}

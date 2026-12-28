@@ -1,0 +1,70 @@
+namespace mapdata
+
+test "nominatim caches responses and offline mode respects cache" {
+    let http = StubHttpState.new()
+    defer http.close()
+    let cache = MemCacheState.new()
+    defer cache.close()
+    let sample = r#"[{"display_name":"Shibuya, Tokyo, Japan","name":"Shibuya","lat":"35.6595","lon":"139.7005"}]"#
+    http.on("nominatim.openstreetmap.org", 200u64, std.bytes.of_str(sample).view_of())
+
+    provide { MapHttp.Stub(http), MapCache.Mem(cache) } {
+        let r1 = search_places("Shibuya, Tokyo", FetchOpts.default())?
+        assert r1.len() == 1u64
+        assert r1[0].short_name == "Shibuya"
+        assert http.calls() == 1u64
+
+        // Second call must hit cache with zero extra HTTP requests.
+        let r2 = search_places("Shibuya, Tokyo", FetchOpts.default())?
+        assert r2.len() == 1u64
+        assert http.calls() == 1u64
+
+        // Offline call succeeds when cached.
+        let r3 = search_places("Shibuya, Tokyo", FetchOpts { offline: true, ..FetchOpts.default() })?
+        assert r3.len() == 1u64
+        assert http.calls() == 1u64
+
+        // Refresh bypasses cache.
+        let r4 = search_places("Shibuya, Tokyo", FetchOpts { refresh: true, ..FetchOpts.default() })?
+        assert r4.len() == 1u64
+        assert http.calls() == 2u64
+
+        // Offline miss raises typed OfflineMiss.
+        let missed = try {
+            let _ = search_places("Unknown Place", FetchOpts { offline: true, ..FetchOpts.default() })?
+            false
+        } catch {
+            MapIoError.OfflineMiss { .. } => true
+            _ => false
+        }
+        assert missed
+    }
+}
+
+test "overpass falls back to secondary mirror on 429" {
+    let http = StubHttpState.new()
+    defer http.close()
+    let cache = MemCacheState.new()
+    defer cache.close()
+    http.on("overpass-api.de", 429u64, std.bytes.of_str("rate limited").view_of())
+    let body = r#"{"elements":[{"type":"node","id":1,"lat":35.6590,"lon":139.7000},{"type":"node","id":2,"lat":35.6600,"lon":139.7000},{"type":"way","id":10,"nodes":[1,2],"tags":{"highway":"primary"}}]}"#
+    http.on("overpass.kumi.systems", 200u64, std.bytes.of_str(body).view_of())
+
+    provide { MapHttp.Stub(http), MapCache.Mem(cache) } {
+        let (map, from_cache) = fetch_osm_map(core.GeoCoord.new(35.6595, 139.7005), 300.0, FetchOpts.default())?
+        assert !from_cache
+        assert map.roads.len() == 1u64
+        assert http.calls() == 2u64
+
+        // Re-fetching uses cache.
+        let (map2, from_cache2) = fetch_osm_map(core.GeoCoord.new(35.6595, 139.7005), 300.0, FetchOpts.default())?
+        assert from_cache2
+        assert map2.roads.len() == 1u64
+        assert http.calls() == 2u64
+    }
+}
+
+test "url_encode escapes spaces and special characters" {
+    let enc = url_encode("San Francisco, CA")
+    assert enc == "San%20Francisco%2C%20CA"
+}

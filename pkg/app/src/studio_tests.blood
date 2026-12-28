@@ -1,0 +1,41 @@
+namespace app
+
+test "studio headless UI builds demo map, switches tabs, and scrubs layers" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    let scene = ui.Scene.open<StudioMsg>(256u64, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    // Trigger Build Offline Demo through pure update.
+    studio_on_pure(mut st, .BuildDemoMap)
+    assert st.has_model
+    assert st.tab is .Preview3d
+    assert st.report is .Some(_)
+    if st.report is .Some(r) {
+        assert r.passed
+        assert r.watertight
+        assert r.manifold_edges
+    }
+
+    // Re-draw Preview tab headlessly.
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    // Scrub layer slider & toggle display modes.
+    studio_on_pure(mut st, .SetSliceLayer(4.0))
+    assert st.slice_enabled
+    assert st.slice_layer == 4u16
+    studio_on_pure(mut st, .StepSliceLayer(2))
+    assert st.slice_layer == 6u16
+    studio_on_pure(mut st, .SetShadingMode(3u64))
+    assert st.shading_idx == 3u64
+    studio_on_pure(mut st, .ToggleWireframe)
+    assert st.show_wireframe
+    studio_on_pure(mut st, .SetTab(0u64))
+    assert st.tab is .SelectArea
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+}
+
+test "slugify_filename creates clean STL stems" {
+    assert slugify_filename("Shibuya, Tokyo!") == "shibuya_tokyo"
+    assert slugify_filename("   ") == "map_plaque"
+}
