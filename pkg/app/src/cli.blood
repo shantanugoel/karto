@@ -17,7 +17,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  --size MM           Plaque outer size in mm (default: 120)\n")
     msg.push("  --shape S           rect | rounded | circle | hex | oct (default: rounded)\n")
     msg.push("  --simplify M        auto | off | light | strong (default: auto)\n")
-    msg.push("  --outer M           base | flat | cutout for --use-boundary (default: base)\n")
+    msg.push("  --outer M           base | flat | cutout | board for --use-boundary (default: base)\n")
     msg.push("  --use-boundary      Mask plaque to Nominatim place boundary polygon\n")
     msg.push("  --no-buildings      Omit buildings (roads/parks/water plaque)\n")
     msg.push("  --no-minor-roads    Keep major arterial roads only\n")

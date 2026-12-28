@@ -457,7 +457,7 @@ pub fn build_heightfield_with_terrain(
                                 hf.layers[idx] = 0u16
                                 hf.kinds[idx] = FeatureKind.Empty.to_u8()
                             }
-                            .RecessedBase => {
+                            .RecessedBase | .Mounted => {
                                 hf.layers[idx] = water_l
                                 hf.kinds[idx] = FeatureKind.Water.to_u8()
                             }
@@ -471,11 +471,12 @@ pub fn build_heightfield_with_terrain(
                 }
             }
 
-            // Optional raised perimeter rim for Cutout, or subtle border trace for FlatSurround.
-            if (cutout_mode && cfg.show_frame) || (outer_mode is .FlatSurround) {
-                let rim_l = if cutout_mode { frame_l } else { road_l }
-                let rim_kind: FeatureKind = if cutout_mode { .Frame } else { .RoadMajor }
-                let reach: i64 = if cutout_mode { 2 } else { 1 }
+            // Raised perimeter rim for Cutout / Mounted-on-board islands, or subtle border trace for FlatSurround.
+            let mounted_mode = has_mask && (outer_mode is .Mounted)
+            if (cutout_mode && cfg.show_frame) || mounted_mode || (outer_mode is .FlatSurround) {
+                let rim_l = if cutout_mode || mounted_mode { frame_l } else { road_l }
+                let rim_kind: FeatureKind = if cutout_mode || mounted_mode { .Frame } else { .RoadMajor }
+                let reach: i64 = if cutout_mode || mounted_mode { 2 } else { 1 }
                 let dim_i = dim.to_i64()
                 for y in 0u64..dim {
                     let yi = y.to_i64()

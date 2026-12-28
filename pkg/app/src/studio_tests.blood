@@ -162,28 +162,27 @@ test "zoom link vs lock area, city zoom z=6, region boundary selection, and cust
     let r0 = st.radius_m
     let z0 = st.zoom_f
 
-    // Linked zoom adjusts radius smoothly with fractional zoom so crop stays framed.
+    // Linked zoom adjusts radius smoothly in 0.1 increments so crop stays framed.
     studio_on_pure(mut st, .ZoomIn)
-    assert st.zoom_f > z0
-    assert st.zoom_f - z0 < 0.5
+    assert std.f64.abs((st.zoom_f - z0) - 0.1) < 1e-6
     assert st.radius_m < r0
 
-    // Locked area lets user zoom freely with zero snap-back.
+    // Locked area lets user zoom freely in 0.1 steps with zero snap-back.
     studio_on_pure(mut st, .ToggleLockArea)
     assert st.lock_area
     let r_locked = st.radius_m
     let z_locked = st.zoom_f
     studio_on_pure(mut st, .ZoomOut)
-    assert st.zoom_f < z_locked
+    assert std.f64.abs((z_locked - st.zoom_f) - 0.1) < 1e-6
     assert st.radius_m == r_locked
 
     // Slider radius never silently yanks zoom.
     studio_on_pure(mut st, .SetRadius(20000.0))
     assert st.radius_m == 20000.0
-    assert st.zoom_f == z_locked - 0.4
+    assert std.f64.abs(st.zoom_f - (z_locked - 0.1)) < 1e-6
 
     // Can zoom all the way out to city scale z=6.0.
-    for _ in 0u64..30u64 {
+    for _ in 0u64..120u64 {
         studio_on_pure(mut st, .ZoomOut)
     }
     assert st.zoom_f == 6.0
@@ -341,4 +340,17 @@ test "Simple Auto mode is default and toggles cleanly with Advanced" {
     studio_on_pure(mut st, .SetUiMode(0u64))
     assert !st.advanced_ui
     assert st.auto_mode
+
+    // Clicking Cutout in Simple (Auto) mode auto-queues city boundary fetch & supports On Board mount.
+    studio_on_pure(mut st, .ApplyProductStyle(3u64))
+    assert st.product_idx == 3u64
+    assert st.pending_io is .FetchBoundary
+    studio_on_pure(mut st, .SetCutoutMount(1u64))
+    assert st.outer_mode_idx == 3u64
+    assert outer_mode_from_idx(st.outer_mode_idx) is .Mounted
+    studio_on_pure(mut st, .SetShape(3u64)) // Hexagon board with cutout mounted on top
+    assert shape_from_idx(st.shape_idx) is .Hexagon
+    studio_on_pure(mut st, .StartDrawCutout)
+    assert st.map_tool_idx == 2u64
+    let _ = scene_min.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
 }

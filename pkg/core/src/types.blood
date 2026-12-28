@@ -287,6 +287,7 @@ pub enum OuterMode {
     RecessedBase
     FlatSurround
     Cutout
+    Mounted
 }
 
 pub fn OuterMode.label(m: OuterMode) -> str {
@@ -294,6 +295,7 @@ pub fn OuterMode.label(m: OuterMode) -> str {
         .RecessedBase => "Base"
         .FlatSurround => "Flat"
         .Cutout => "Cutout"
+        .Mounted => "Board"
     }
 }
 
@@ -305,6 +307,8 @@ pub fn OuterMode.from_name(name: str) -> Option<OuterMode> {
         .Some(.FlatSurround)
     } else if low == "cutout" || low == "cut" || low == "Cutout" {
         .Some(.Cutout)
+    } else if low == "board" || low == "mounted" || low == "onboard" || low == "Board" || low == "Mounted" {
+        .Some(.Mounted)
     } else {
         .None
     }

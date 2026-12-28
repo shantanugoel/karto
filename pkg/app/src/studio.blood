@@ -49,6 +49,9 @@ pub enum StudioMsg {
     ClearPin
     FinishDraftMask
     ClearMask
+    FetchCurrentBoundary
+    StartDrawCutout
+    SetCutoutMount(u64)
     SetOuterMode(u64)
     ToggleMaskExclude
     SetBearing(f32)
@@ -100,6 +103,7 @@ pub enum StudioMsg {
 pub enum PendingIo {
     None
     Search
+    FetchBoundary
     FetchTiles
     RefreshTiles
     BuildLive
@@ -112,6 +116,7 @@ pub enum PendingIo {
 /// Request sent to the background job worker (keeps UI fully responsive during HTTP + meshing).
 pub enum JobReq {
     Search { seq: u64, query: str }
+    FetchBoundary { seq: u64, query: str }
     Build {
         seq: u64
         cfg: core.BuildConfig
@@ -127,6 +132,7 @@ pub enum JobReq {
 /// Response returned from the background job worker.
 pub enum JobRes {
     SearchResults { seq: u64, query: str, hits: Vec<core.GeoSearchResult>, err: str }
+    BoundaryResult { seq: u64, query: str, hit: Option<core.GeoSearchResult>, err: str }
     BuildDone {
         seq: u64
         label: str
@@ -212,7 +218,8 @@ pub struct StudioState {
 
     // Region boundary / custom polygon mask state.
     pub active_mask: Option<core.AreaMask> = .None
-    pub outer_mode_idx: u64 = 0u64 // 0=Base, 1=Flat, 2=Cutout
+    pub outer_mode_idx: u64 = 0u64 // 0=Base, 1=Flat, 2=Cutout, 3=Board (Mounted)
+    pub boundary_query: str = "Shibuya, Tokyo"
     pub mask_exclude: bool = false
     pub draft_mask_pts: Vec<core.GeoCoord> = []
     pub marker_pin: Option<core.GeoCoord> = .None
@@ -362,6 +369,7 @@ pub fn outer_mode_from_idx(idx: u64) -> core.OuterMode {
     match idx {
         1u64 => .FlatSurround
         2u64 => .Cutout
+        3u64 => .Mounted
         _ => .RecessedBase
     }
 }
@@ -590,6 +598,10 @@ priv fn select_suggestion(mut s: StudioState, idx: u64) {
     let hit = s.suggestions[idx]
     let safe_title = core.ascii_title_fallback(hit.short_name, s.search_field.value)
     s.center = hit.coord
+    s.boundary_query = s.search_field.value.trim().clone()
+    if s.boundary_query.len() == 0u64 {
+        s.boundary_query = hit.short_name.clone()
+    }
     s.title_field.set(safe_title)
     s.search_field.set(hit.short_name)
     s.show_suggestions = false
@@ -715,6 +727,14 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.max_height_mm = 14.0
                     s.use_terrain = false
                     s.tile_grid = 1u64
+                    if s.outer_mode_idx == 2u64 {
+                        s.outer_mode_idx = 3u64
+                        if s.active_mask is .Some(m) {
+                            let upd = m.clone()
+                            upd.outer_mode = .Mounted
+                            s.active_mask = .Some(move upd)
+                        }
+                    }
                     s.status_is_err = false
                     s.status_msg = "Wall Plaque: beveled gallery frame + title & coords."
                 }
@@ -742,15 +762,25 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.status_msg = "Topo Hills: real DEM elevation terraces with semantic AMS colors."
                 }
                 3u64 => {
-                    s.outer_mode_idx = 2u64
+                    if s.outer_mode_idx != 2u64 && s.outer_mode_idx != 3u64 {
+                        s.outer_mode_idx = 2u64
+                    }
                     s.tile_grid = 1u64
                     if s.active_mask is .Some(m) {
                         let upd = m.clone()
-                        upd.outer_mode = .Cutout
+                        upd.outer_mode = outer_mode_from_idx(s.outer_mode_idx)
                         s.active_mask = .Some(move upd)
-                        s.status_msg = "Cutout: arbitrary silhouette with raised border rim."
+                        s.status_msg = if s.outer_mode_idx == 3u64 {
+                            "Cutout on ${shape_from_idx(s.shape_idx).label()} board: ready to Build 3D Map."
+                        } else {
+                            "Free cutout silhouette with raised border rim."
+                        }
+                    } else if s.boundary_query.trim().len() > 0u64 {
+                        s.pending_io = .FetchBoundary
+                        s.status_msg = "Loading cutout boundary for '${s.boundary_query}'..."
                     } else {
-                        s.status_msg = "Cutout ready: search a city boundary or draw one with the Mask tool."
+                        s.map_tool_idx = 2u64
+                        s.status_msg = "Click points on the map to draw your cutout shape."
                     }
                     s.status_is_err = false
                 }
@@ -774,14 +804,20 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 s.radius_m = p.radius_m.to_f32()
                 s.zoom_f = p.zoom.to_f64()
                 s.title_field.set(p.title)
+                s.boundary_query = p.boundary_query.clone()
                 s.use_terrain = p.use_terrain
                 s.theme_idx = p.theme_idx
-                s.product_idx = if p.use_terrain { 2u64 } else { 0u64 }
+                if s.product_idx == 3u64 && p.boundary_query.len() > 0u64 {
+                    s.active_mask = .None
+                    s.pending_io = .FetchBoundary
+                } else {
+                    s.product_idx = if p.use_terrain { 2u64 } else { 0u64 }
+                }
                 s.show_suggestions = false
                 s.map_dirty = true
                 if p.demo_only {
                     s.pending_io = .BuildDemo
-                } else {
+                } else if !(s.pending_io is .FetchBoundary) {
                     s.status_is_err = false
                     s.status_msg = "Moved to ${p.name}. Drag to refine, then Build 3D Map."
                     s.fit_zoom_to_radius()
@@ -790,7 +826,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             }
         }
         .ZoomIn => {
-            let next_z = std.f64.clamp(s.zoom_f + 0.4, 6.0, 18.0)
+            let next_z = std.f64.clamp(std.f64.round((s.zoom_f + 0.1) * 10.0) / 10.0, 6.0, 18.0)
             let dz = next_z - s.zoom_f
             if std.f64.abs(dz) > 1e-5 {
                 let prev_t = std.f64.floor(s.zoom_f)
@@ -803,7 +839,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.map_dirty = true
         }
         .ZoomOut => {
-            let next_z = std.f64.clamp(s.zoom_f - 0.4, 6.0, 18.0)
+            let next_z = std.f64.clamp(std.f64.round((s.zoom_f - 0.1) * 10.0) / 10.0, 6.0, 18.0)
             let dz = next_z - s.zoom_f
             if std.f64.abs(dz) > 1e-5 {
                 let prev_t = std.f64.floor(s.zoom_f)
@@ -944,6 +980,34 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.status_is_err = false
             s.status_msg = "Mask cleared."
         }
+        .FetchCurrentBoundary => {
+            s.pending_io = .FetchBoundary
+            s.status_is_err = false
+            s.status_msg = "Fetching boundary polygon for '${s.boundary_query}'..."
+        }
+        .StartDrawCutout => {
+            s.active_mask = .None
+            s.draft_mask_pts.clear()
+            s.map_tool_idx = 2u64
+            s.map_dirty = true
+            s.status_is_err = false
+            s.status_msg = "Click points around your region on the map. Click the first dot or Finish Shape."
+        }
+        .SetCutoutMount(i) => {
+            s.outer_mode_idx = if i == 1u64 { 3u64 } else { 2u64 }
+            if s.active_mask is .Some(m) {
+                let upd = m.clone()
+                upd.outer_mode = outer_mode_from_idx(s.outer_mode_idx)
+                s.active_mask = .Some(move upd)
+            }
+            s.map_dirty = true
+            s.status_is_err = false
+            s.status_msg = if i == 1u64 {
+                "Cutout mounted on ${shape_from_idx(s.shape_idx).label()} board (pick board shape below)."
+            } else {
+                "Free-form cutout silhouette (no outer board)."
+            }
+        }
         .SetOuterMode(i) => {
             s.outer_mode_idx = i
             if s.active_mask is .Some(m) {
@@ -977,8 +1041,8 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.pending_io = .FetchTiles
         }
         .MapWheel { dy, precise } => {
-            let raw_dz = if precise { -dy.to_f64() * 0.006 } else { -dy.to_f64() * 0.16 }
-            let dz = std.f64.clamp(raw_dz, -0.35, 0.35)
+            let raw_dz = if precise { -dy.to_f64() * 0.0045 } else { -dy.to_f64() * 0.1 }
+            let dz = std.f64.clamp(raw_dz, -0.2, 0.2)
             let next_z = std.f64.clamp(s.zoom_f + dz, 6.0, 18.0)
             let actual_dz = next_z - s.zoom_f
             if std.f64.abs(actual_dz) > 1e-5 {
@@ -1329,15 +1393,50 @@ priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
             .ApplyProductStyle(mapped)
         })
         let desc = match s.product_idx {
-            1u64 => "98 mm circular road & water coaster, flat-topped and spill-ready."
-            3u64 => "Cuts the map to a city boundary or custom shape with a raised rim."
+            1u64 => "98 mm road & water coaster, flat-topped and spill-ready."
+            3u64 => if s.outer_mode_idx == 3u64 {
+                "Raised region cutout mounted on your chosen board shape."
+            } else {
+                "Free-form city/custom silhouette with a raised border rim."
+            }
             4u64 => "Splits your region into 4 seamless 200 mm Bambu X1C wall plates."
             _ => "Beveled gallery plaque with embossed title, coords, and crisp detail."
         }
         v.text("pdesc", desc, sub_st)
+
+        if s.product_idx == 3u64 {
+            let mount_idx: u64 = if s.outer_mode_idx == 3u64 { 1u64 } else { 0u64 }
+            let mounts: [str; 2] = ["Free Shape", "On Board"]
+            ui.kit.segments(mut v, "cmount", mounts, mount_idx, 330.0, .Dark, |i| .SetCutoutMount(i))
+            if s.active_mask is .Some(m) {
+                v.row("cmask_ok", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    ui.kit.badge(mut v, "mbd", "SHAPE", .Ok, .Dark)
+                    v.text("mnm", core.truncate_utf8(m.name, 22u64), lbl_st)
+                    v.space()
+                    ui.kit.button(mut v, "mred", "Redraw", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StartDrawCutout)
+                    ui.kit.button(mut v, "mclr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                })
+            } else if s.draft_mask_pts.len() >= 3u64 {
+                v.row("cmask_fin", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    ui.kit.button(mut v, "mfin", "Finish Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FinishDraftMask)
+                    ui.kit.button(mut v, "mclr2", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                })
+            } else {
+                v.row("cmask_act", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    ui.kit.button(mut v, "mget", "Get City Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FetchCurrentBoundary)
+                    ui.kit.button(mut v, "mdrw", "Draw Shape", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .StartDrawCutout)
+                })
+            }
+        }
     })
 
-    compact_card(mut v, "style_s_card", "2. Size, Colors & Label", "", false, |mut v| {
+    let show_board_shape = s.product_idx == 0u64 || s.product_idx == 1u64 || (s.product_idx == 3u64 && s.outer_mode_idx == 3u64)
+    compact_card(mut v, "style_s_card", "2. Board, Size & Colors", "", false, |mut v| {
+        if show_board_shape {
+            v.text("shl", "Board Shape", lbl_st)
+            let shapes: [str; 5] = ["Rect", "Round", "Circle", "Hex", "Oct"]
+            ui.kit.segments(mut v, "shape_s", shapes, s.shape_idx, 330.0, .Dark, |i| .SetShape(i))
+        }
         if s.product_idx == 0u64 || s.product_idx == 3u64 {
             v.text("szl", "Print Size (Bambu X1C 256 mm bed)", lbl_st)
             v.row("sz_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
@@ -1352,10 +1451,10 @@ priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
         studio_text_field(mut v, "title_s", "Title on Plaque", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
         studio_text_field(mut v, "sub_s", "Subtitle (blank = GPS coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
 
-        if (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 {
+        if s.product_idx != 3u64 && ((s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64) {
             v.row("ms_row", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                let outer_lbls: [str; 3] = ["Base", "Flat", "Cutout"]
-                ui.kit.segments(mut v, "outer_ms", outer_lbls, s.outer_mode_idx, 180.0, .Dark, |i| .SetOuterMode(i))
+                let outer_lbls: [str; 4] = ["Base", "Flat", "Cutout", "Board"]
+                ui.kit.segments(mut v, "outer_ms", outer_lbls, s.outer_mode_idx, 224.0, .Dark, |i| .SetOuterMode(i))
                 if s.draft_mask_pts.len() >= 3u64 {
                     ui.kit.button(mut v, "m_fins", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FinishDraftMask)
                 }
@@ -1444,13 +1543,15 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.switch(mut v, "fr_on", "Frame", s.show_frame, .ToggleFrame, .Dark)
         })
 
-        // Show region/mask controls when a boundary or custom mask is active or Mask tool is selected.
-        if (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 || s.map_tool_idx == 2u64 {
+        // Show region/mask controls when a boundary or custom mask is active or Mask/Cutout tool is selected.
+        if (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 || s.map_tool_idx == 2u64 || s.product_idx == 3u64 {
             v.row("mask_row", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                let outer_lbls: [str; 3] = ["Base", "Flat", "Cutout"]
-                ui.kit.segments(mut v, "outer_m", outer_lbls, s.outer_mode_idx, 168.0, .Dark, |i| .SetOuterMode(i))
+                let outer_lbls: [str; 4] = ["Base", "Flat", "Cutout", "Board"]
+                ui.kit.segments(mut v, "outer_m", outer_lbls, s.outer_mode_idx, 198.0, .Dark, |i| .SetOuterMode(i))
                 ui.kit.button(mut v, "m_inv", if s.mask_exclude { "Excl" } else { "Keep" }, ui.kit.ButtonStyle { kind: if s.mask_exclude { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleMaskExclude)
-                if s.draft_mask_pts.len() >= 3u64 {
+                if s.active_mask is .None && s.draft_mask_pts.len() == 0u64 {
+                    ui.kit.button(mut v, "m_fetch", "City", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FetchCurrentBoundary)
+                } else if s.draft_mask_pts.len() >= 3u64 {
                     ui.kit.button(mut v, "m_fin", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FinishDraftMask)
                 }
                 v.space()
@@ -1948,6 +2049,24 @@ priv fn run_job_worker(
                 }
                 let _ = tx.try_send(.SearchResults { seq, query, hits: move res, err: "" })
             }
+            .FetchBoundary { seq, query } => {
+                let res = try {
+                    mapdata.search_places(query, mapdata.FetchOpts { timeout_s: 12u64, ..mapdata.FetchOpts.default() })?
+                } catch {
+                    _ => {
+                        let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Could not fetch city boundary." })
+                        continue
+                    }
+                }
+                let picked: Option<core.GeoSearchResult> = .None
+                for h in res {
+                    if h.boundary is .Some(_) {
+                        picked = .Some(h.clone())
+                        break
+                    }
+                }
+                let _ = tx.try_send(.BoundaryResult { seq, query, hit: move picked, err: "" })
+            }
             .Build { seq, cfg, label, use_demo, auto_mode, is_coaster, cached_osm, osm_key } => {
                 let from_cache = false
                 let map_opt: Option<core.OsmMap> = if use_demo {
@@ -2186,6 +2305,17 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                         need_repaint = true
                     }
                 }
+                .FetchBoundary => {
+                    let q = state.boundary_query.trim()
+                    if q.len() > 0u64 {
+                        state.search_seq = state.search_seq + 1u64
+                        state.searching = true
+                        state.status_is_err = false
+                        state.status_msg = "Loading cutout shape for '$q'..."
+                        let _ = job_req_tx.try_send(.FetchBoundary { seq: state.search_seq, query: q })
+                        need_repaint = true
+                    }
+                }
                 .BuildLive => {
                     if !state.building {
                         state.build_seq = state.build_seq + 1u64
@@ -2261,6 +2391,38 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                         } else {
                                             "No places found for '$query'."
                                         }
+                                    }
+                                    need_repaint = true
+                                }
+                            }
+                            .BoundaryResult { seq, query, hit, err } => {
+                                if seq == state.search_seq {
+                                    state.searching = false
+                                    if err.len() > 0u64 {
+                                        state.status_is_err = true
+                                        state.status_msg = err
+                                    } else if move hit is .Some(h) {
+                                        if h.boundary is .Some(b) {
+                                            state.center = b.bbox_center()
+                                            state.radius_m = b.suggested_radius_m(state.center).to_f32()
+                                            let safe_title = core.ascii_title_fallback(h.short_name, query)
+                                            state.title_field.set(safe_title)
+                                            state.active_mask = .Some(core.AreaMask {
+                                                name: h.short_name.clone()
+                                                polygons: b.polygons.clone()
+                                                exclude: false
+                                                outer_mode: outer_mode_from_idx(state.outer_mode_idx)
+                                            })
+                                            state.mask_exclude = false
+                                            state.fit_zoom_to_radius()
+                                            state.map_dirty = true
+                                            queue_visible_tiles(mut state, tile_req_tx, false)
+                                            state.status_is_err = false
+                                            state.status_msg = "Cutout loaded for '$safe_title'! Pick Free Shape / On Board, then Build 3D Map."
+                                        }
+                                    } else {
+                                        state.status_is_err = false
+                                        state.status_msg = "No boundary polygon found for '$query'. Click Draw Shape to trace your cutout."
                                     }
                                     need_repaint = true
                                 }

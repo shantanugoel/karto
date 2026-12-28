@@ -515,7 +515,7 @@ test "area masks, outer modes, simplification, and feature toggles stay manifold
         unproject_m(center, -220.0, 270.0),
         unproject_m(center, -280.0, -240.0),
     ]
-    let modes: [OuterMode; 3] = [.RecessedBase, .FlatSurround, .Cutout]
+    let modes: [OuterMode; 4] = [.RecessedBase, .FlatSurround, .Cutout, .Mounted]
     for mode in modes {
         let mask = AreaMask { name: "TEST", polygons: [poly.clone()], exclude: false, outer_mode: mode }
         let cfg = BuildConfig {
@@ -536,6 +536,27 @@ test "area masks, outer modes, simplification, and feature toggles stay manifold
         assert r.manifold_edges
         assert r.manifold_vertices
         assert r.overhang_tris == 0u64
+    }
+
+    // Mounted cutout on Circle and Hexagon boards keeps the board silhouette & stays manifold.
+    let board_shapes: [PlaqueShape; 2] = [.Circle, .Hexagon]
+    for sh in board_shapes {
+        let bm = AreaMask { name: "ISLAND", polygons: [poly.clone()], exclude: false, outer_mode: .Mounted }
+        let bcfg = BuildConfig {
+            center
+            radius_m: 420.0
+            size_mm: 80.0
+            cell_mm: 0.55
+            shape: sh
+            mask: .Some(move bm)
+            ..BuildConfig {}
+        }
+        let (bhf, _, _) = build_heightfield(map, bcfg)
+        let _ = sanitize_heightfield(mut bhf, bcfg.profile)
+        let br = verify_mesh(mesh_heightfield(bhf), bcfg.profile)
+        assert br.passed
+        assert br.watertight
+        assert br.overhang_tris == 0u64
     }
 
     // Exclude mask + roads/water only (no buildings).
