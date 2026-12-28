@@ -292,17 +292,31 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
     let label_l = frame_l + rel
     let max_bldg_l = std.num.max<u16>(mm_to_layers(cfg.max_height_mm, lh), bldg_base_l + rel * 2u16)
 
+    let eff_simp: u8 = match cfg.simplify {
+        .Off => 0u8
+        .Light => 1u8
+        .Strong => 2u8
+        .Auto => if cfg.radius_m > 3500.0 { 2u8 } else if cfg.radius_m > 1200.0 { 1u8 } else { 0u8 }
+    }
+
+    let has_mask = if cfg.mask is .Some(m) { m.polygons.len() > 0u64 } else { false }
+    let outer_mode = if cfg.mask is .Some(m) { m.outer_mode } else { OuterMode.RecessedBase }
+    let mask_exclude = if cfg.mask is .Some(m) { m.exclude } else { false }
+    let cutout_mode = has_mask && (outer_mode is .Cutout)
+
     let is_rect_like = (cfg.shape is .Rect) || (cfg.shape is .Rounded)
-    let want_title = cfg.title.trim().len() > 0 && is_rect_like && cfg.show_frame
+    let want_title = !cutout_mode && cfg.title.trim().len() > 0 && is_rect_like && cfg.show_frame
     let banner_h_mm = if want_title { std.f64.clamp(actual_size * 0.11, 8.5, 13.5) } else { 0.0 }
     if cfg.title.trim().len() > 0 && !want_title {
-        if !cfg.show_frame {
+        if cutout_mode {
+            warnings.push("Title label omitted in Cutout mode; switch to Base or Flat surround to emboss title.")
+        } else if !cfg.show_frame {
             warnings.push("Title label omitted when frame border is turned off.")
         } else {
             warnings.push("Title label omitted on ${cfg.shape.label()} shape; switch to Rect or Rounded to emboss title.")
         }
     }
-    let frame_mm = if cfg.show_frame { std.f64.max(cfg.frame_width_mm, cfg.profile.min_feature_mm * 2.0) } else { 0.0 }
+    let frame_mm = if !cutout_mode && cfg.show_frame { std.f64.max(cfg.frame_width_mm, cfg.profile.min_feature_mm * 2.0) } else { 0.0 }
 
     let n_cells = dim * dim
     let mask_plaque = Vec.filled<bool>(n_cells, false)
@@ -315,9 +329,9 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
         for x in 0u64..dim {
             let px = (x.to_f64() + 0.5) * cell_mm
             let idx = row + x
-            if inside_plaque_shape(px, py, actual_size, cfg.shape) {
+            if cutout_mode || inside_plaque_shape(px, py, actual_size, cfg.shape) {
                 mask_plaque[idx] = true
-                if inside_inner_map(px, py, actual_size, cfg.shape, frame_mm, banner_h_mm) {
+                if cutout_mode || inside_inner_map(px, py, actual_size, cfg.shape, frame_mm, banner_h_mm) {
                     mask_inner[idx] = true
                     hf.layers[idx] = land_l
                     hf.kinds[idx] = FeatureKind.Land.to_u8()
@@ -340,60 +354,224 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
     let scale_mm_per_m = std.f64.max(map_w, map_h) / (2.0 * cfg.radius_m)
     let min_feat_r = std.f64.max(cfg.profile.min_feature_mm * 0.5, cell_mm * 0.65)
 
-    // 1. Water bodies (recessed below land level so rivers/lakes read crisply).
-    for poly in map.water_polys {
-        let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, poly.outer.view_of())
-        let holes_p: Vec<Vec<(f64, f64)>> = []
-        for hr in poly.holes {
-            holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
+    // Apply arbitrary region boundary or custom polygon mask when present.
+    if has_mask {
+        let proj_polys: Vec<Vec<(f64, f64)>> = []
+        if cfg.mask is .Some(m) {
+            for poly in m.polygons {
+                if poly.len() >= 3u64 {
+                    proj_polys.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, poly.view_of()))
+                }
+            }
         }
-        rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), water_l, .Water, false)
+        let mask_selected = Vec.filled<bool>(n_cells, false)
+        let selected_count: u64 = 0u64
+        for y in 0u64..dim {
+            let py = (y.to_f64() + 0.5) * cell_mm
+            let row = y * dim
+            for x in 0u64..dim {
+                let idx = row + x
+                if !mask_inner[idx] { continue }
+                let px = (x.to_f64() + 0.5) * cell_mm
+                let inside_any = false
+                for rp in proj_polys {
+                    if point_in_ring(px, py, rp.view_of()) {
+                        inside_any = true
+                        break
+                    }
+                }
+                let keep = if mask_exclude { !inside_any } else { inside_any }
+                mask_selected[idx] = keep
+                if keep { selected_count = selected_count + 1u64 }
+            }
+        }
+
+        if selected_count == 0u64 {
+            warnings.push("Mask excluded the entire visible area; falling back to full map.")
+            if cutout_mode {
+                cutout_mode = false
+                for idx in 0u64..n_cells {
+                    if mask_inner[idx] {
+                        hf.layers[idx] = land_l
+                        hf.kinds[idx] = FeatureKind.Land.to_u8()
+                    }
+                }
+            }
+        } else {
+            for y in 0u64..dim {
+                let row = y * dim
+                for x in 0u64..dim {
+                    let idx = row + x
+                    if !mask_inner[idx] { continue }
+                    if !mask_selected[idx] {
+                        match outer_mode {
+                            .Cutout => {
+                                hf.layers[idx] = 0u16
+                                hf.kinds[idx] = FeatureKind.Empty.to_u8()
+                            }
+                            .RecessedBase => {
+                                hf.layers[idx] = water_l
+                                hf.kinds[idx] = FeatureKind.Water.to_u8()
+                            }
+                            .FlatSurround => {
+                                hf.layers[idx] = land_l
+                                hf.kinds[idx] = FeatureKind.Land.to_u8()
+                            }
+                        }
+                        mask_inner[idx] = false
+                    }
+                }
+            }
+
+            // Optional raised perimeter rim for Cutout, or subtle border trace for FlatSurround.
+            if (cutout_mode && cfg.show_frame) || (outer_mode is .FlatSurround) {
+                let rim_l = if cutout_mode { frame_l } else { road_l }
+                let rim_kind: FeatureKind = if cutout_mode { .Frame } else { .RoadMajor }
+                let reach: i64 = if cutout_mode { 2 } else { 1 }
+                let dim_i = dim.to_i64()
+                for y in 0u64..dim {
+                    let yi = y.to_i64()
+                    let row = y * dim
+                    for x in 0u64..dim {
+                        let idx = row + x
+                        if !mask_selected[idx] { continue }
+                        let xi = x.to_i64()
+                        let near_edge = false
+                        for dy in -reach..=reach {
+                            if near_edge { break }
+                            for dx in -reach..=reach {
+                                let nx = xi + dx
+                                let ny = yi + dy
+                                if nx < 0 || ny < 0 || nx >= dim_i || ny >= dim_i {
+                                    near_edge = true
+                                    break
+                                }
+                                if !mask_selected[ny.to_u64() * dim + nx.to_u64()] {
+                                    near_edge = true
+                                    break
+                                }
+                            }
+                        }
+                        if near_edge {
+                            hf.layers[idx] = rim_l
+                            hf.kinds[idx] = rim_kind.to_u8()
+                            mask_inner[idx] = false
+                        }
+                    }
+                }
+            }
+        }
     }
-    for ww in map.waterways {
-        let pts = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, ww.points.view_of())
-        let r_mm = std.f64.max(ww.width_m * 0.5 * scale_mm_per_m, min_feat_r)
-        for i in 1u64..pts.len() {
-            let a = pts[i - 1u64]
-            let b = pts[i]
-            rasterize_segment(mut hf, mask_inner.view_of(), a.0, a.1, b.0, b.1, r_mm, water_l, .Water, false)
+
+    // 1. Water bodies (recessed below land level so rivers/lakes read crisply).
+    if cfg.show_water {
+        for poly in map.water_polys {
+            let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, poly.outer.view_of())
+            let holes_p: Vec<Vec<(f64, f64)>> = []
+            for hr in poly.holes {
+                holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
+            }
+            rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), water_l, .Water, false)
+        }
+        for ww in map.waterways {
+            let pts = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, ww.points.view_of())
+            let r_mm = std.f64.max(ww.width_m * 0.5 * scale_mm_per_m, min_feat_r)
+            for i in 1u64..pts.len() {
+                let a = pts[i - 1u64]
+                let b = pts[i]
+                rasterize_segment(mut hf, mask_inner.view_of(), a.0, a.1, b.0, b.1, r_mm, water_l, .Water, false)
+            }
         }
     }
 
     // 2. Parks and green spaces.
-    for poly in map.parks {
-        let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, poly.outer.view_of())
-        let holes_p: Vec<Vec<(f64, f64)>> = []
-        for hr in poly.holes {
-            holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
+    if cfg.show_parks {
+        for poly in map.parks {
+            let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, poly.outer.view_of())
+            let holes_p: Vec<Vec<(f64, f64)>> = []
+            for hr in poly.holes {
+                holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
+            }
+            rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), park_l, .Park, false)
         }
-        rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), park_l, .Park, false)
     }
 
     // 3. Roads (major + minor, guaranteed printable width >= min_feature_mm).
-    for road in map.roads {
-        let pts = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, road.points.view_of())
-        let r_mm = std.f64.max(road.width_m * 0.5 * scale_mm_per_m, min_feat_r)
-        let kind: FeatureKind = if road.major { .RoadMajor } else { .RoadMinor }
-        for i in 1u64..pts.len() {
-            let a = pts[i - 1u64]
-            let b = pts[i]
-            rasterize_segment(mut hf, mask_inner.view_of(), a.0, a.1, b.0, b.1, r_mm, road_l, kind, true)
+    if cfg.show_roads {
+        for road in map.roads {
+            if !road.major && (!cfg.show_minor_roads || eff_simp >= 2u8) { continue }
+            let pts = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, road.points.view_of())
+            let r_mm = std.f64.max(road.width_m * 0.5 * scale_mm_per_m, min_feat_r)
+            let kind: FeatureKind = if road.major { .RoadMajor } else { .RoadMinor }
+            for i in 1u64..pts.len() {
+                let a = pts[i - 1u64]
+                let b = pts[i]
+                rasterize_segment(mut hf, mask_inner.view_of(), a.0, a.1, b.0, b.1, r_mm, road_l, kind, true)
+            }
         }
     }
 
-    // 4. Buildings (scaled from real heights, starting at bldg_base_l so every building pops above roads/frame).
-    let bldg_scale = std.f64.clamp(cfg.building_scale, 0.2, 5.0)
-    let span_mm = std.f64.max(1.0, cfg.max_height_mm - bldg_base_l.to_f64() * lh)
-    for b in map.buildings {
-        let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, b.outer.view_of())
-        let holes_p: Vec<Vec<(f64, f64)>> = []
-        for hr in b.holes {
-            holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
+    // 4. Buildings (scaled from real heights, with simplification filter and optional block closing).
+    if cfg.show_buildings {
+        let bldg_scale = std.f64.clamp(cfg.building_scale, 0.2, 5.0)
+        let span_mm = std.f64.max(1.0, cfg.max_height_mm - bldg_base_l.to_f64() * lh)
+        let min_bldg_mm = if eff_simp == 1u8 {
+            cfg.profile.min_feature_mm * 1.15
+        } else if eff_simp >= 2u8 {
+            cfg.profile.min_feature_mm * 1.8
+        } else {
+            0.0
         }
-        let raw_mm = b.height_m * scale_mm_per_m * 1.65 * bldg_scale
-        let clamped_extra = std.f64.clamp(raw_mm, lh * rel.to_f64(), span_mm)
-        let top_l = std.num.min<u16>(bldg_base_l + mm_to_layers(clamped_extra, lh), max_bldg_l)
-        rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), top_l, .Building, true)
+        for b in map.buildings {
+            let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, b.outer.view_of())
+            if outer_p.len() < 3u64 { continue }
+            if min_bldg_mm > 0.0 {
+                let bx0 = outer_p[0].0
+                let bx1 = outer_p[0].0
+                let by0 = outer_p[0].1
+                let by1 = outer_p[0].1
+                for p in outer_p {
+                    if p.0 < bx0 { bx0 = p.0 }
+                    if p.0 > bx1 { bx1 = p.0 }
+                    if p.1 < by0 { by0 = p.1 }
+                    if p.1 > by1 { by1 = p.1 }
+                }
+                if std.f64.max(bx1 - bx0, by1 - by0) < min_bldg_mm { continue }
+            }
+            let holes_p: Vec<Vec<(f64, f64)>> = []
+            for hr in b.holes {
+                holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
+            }
+            let raw_mm = b.height_m * scale_mm_per_m * 1.65 * bldg_scale
+            let clamped_extra = std.f64.clamp(raw_mm, lh * rel.to_f64(), span_mm)
+            let top_l = std.num.min<u16>(bldg_base_l + mm_to_layers(clamped_extra, lh), max_bldg_l)
+            rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), top_l, .Building, true)
+        }
+
+        // Morphological 1-cell closing merges sub-nozzle micro-alleys into cleaner solid blocks.
+        if eff_simp >= 2u8 {
+            let orig_l = hf.layers.clone()
+            let orig_k = hf.kinds.clone()
+            let bk = FeatureKind.Building.to_u8()
+            for y in 1u64..(dim - 1u64) {
+                let row = y * dim
+                for x in 1u64..(dim - 1u64) {
+                    let idx = row + x
+                    if !mask_inner[idx] || orig_k[idx] == bk { continue }
+                    let l_i = idx - 1u64
+                    let r_i = idx + 1u64
+                    let d_i = idx - dim
+                    let u_i = idx + dim
+                    if orig_k[l_i] == bk && orig_k[r_i] == bk {
+                        hf.layers[idx] = std.num.min<u16>(orig_l[l_i], orig_l[r_i])
+                        hf.kinds[idx] = bk
+                    } else if orig_k[d_i] == bk && orig_k[u_i] == bk {
+                        hf.layers[idx] = std.num.min<u16>(orig_l[d_i], orig_l[u_i])
+                        hf.kinds[idx] = bk
+                    }
+                }
+            }
+        }
     }
 
     // 5. Optional embossed title text inside the banner strip.

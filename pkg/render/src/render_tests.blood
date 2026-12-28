@@ -134,6 +134,33 @@ test "camera pan_scaled shifts target and rotated map renders tiles and compass"
     assert tiled_rot.rgba != empty_rot.rgba
 }
 
+test "rotated screen-latlon round trip and map mask overlay render cleanly" {
+    let center = core.GeoCoord.new(40.7580, -73.9855)
+    let c = screen_px_to_latlon_rotated(185.0, 64.0, 240u64, 180u64, center, 15u32, 29.0)
+    let (sx, sy) = latlon_to_screen_px_rotated(c, 240u64, 180u64, center, 15u32, 29.0)
+    assert std.f32.abs(sx - 185.0) < 0.5
+    assert std.f32.abs(sy - 64.0) < 0.5
+
+    let ring: Vec<core.GeoCoord> = [
+        core.unproject_m(center, -220.0, -180.0),
+        core.unproject_m(center, 220.0, -180.0),
+        core.unproject_m(center, 200.0, 210.0),
+        core.unproject_m(center, -200.0, 190.0),
+    ]
+    let draft: Vec<core.GeoCoord> = [
+        core.unproject_m(center, -80.0, -80.0),
+        core.unproject_m(center, 80.0, -50.0),
+        core.unproject_m(center, 40.0, 90.0),
+    ]
+    let ov = MapOverlay { mask_rings: [ring], draft_pts: draft, exclude: false, cutout: false }
+    let fb = render_map_viewport_ex(240u64, 180u64, center, 15u32, 350.0, 29.0, .Rounded, [], ov)
+    assert count_non_bg(fb, 24u8, 30u8, 40u8) > 150u64
+
+    // Huge locked radius at zoom 18 should skip offscreen outline drawing cleanly.
+    let huge = render_map_viewport_ex(240u64, 180u64, center, 18u32, 25000.0, 0.0, .Circle, [], MapOverlay {})
+    assert huge.width == 240u64
+}
+
 test "antialias pass runs cleanly on 3D mesh" {
     let center = core.GeoCoord.new(35.6595, 139.7005)
     let map = core.sample_demo_map(center)

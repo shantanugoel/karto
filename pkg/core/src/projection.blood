@@ -92,7 +92,7 @@ pub fn zoom_for_radius(lat: f64, radius_m: f64, view_min_px: f64) -> u32 {
     let target_mpp = (radius_m * 2.0) / std.f64.max(120.0, view_min_px * 0.62)
     let best: u32 = 14u32
     let best_err: f64 = 1e9
-    for z in 10u32..=18u32 {
+    for z in 6u32..=18u32 {
         let mpp = meters_per_pixel(lat, z)
         let err = std.f64.abs(std.f64.ln(mpp / target_mpp))
         if err < best_err {

@@ -18,9 +18,11 @@ Blood's `caps` manifest rules enforce a strict separation between pure geometry/
 Direct extrusion of raw OpenStreetMap polygons produces self-intersections, sliver walls, and T-junctions. Instead, `pkg/core` builds geometry on a quantized 2.5D integer-layer heightfield:
 
 1. **Projection (`projection.blood`)**: Maps WGS84 coordinates onto a local tangent plane centered at the plaque midpoint, optionally rotated CCW by `bearing_deg` (for example `+29` for Manhattan), and scaled to millimeters inside the inner map area (`+X` right, `+Y` up, `+Z` up).
-2. **Layer Quantization (`heightfield.blood`)**: Every cell `(x, y)` stores an exact `u16` layer count (`layer * layer_height_mm`). Feature classes sit on 5 crisp, non-overlapping Z bands for predictable single-extruder filament swaps:
-   - `Water / Base` (`>= min_base_mm`) -> `Land` -> `Parks` -> `Roads & Frame` -> `Buildings & Title` (every building and embossed title stroke sits strictly above the dark roads/frame band).
-   - Linear features (roads, waterways) and built-in stroke font glyphs (`font.blood`) are capsule-rasterized at `>= min_feature_mm` (default `max(2 * nozzle_mm, 0.80 mm)`).
+2. **Layer Quantization, Simplification & Masking (`heightfield.blood`)**: Every cell `(x, y)` stores an exact `u16` layer count (`layer * layer_height_mm`). Feature classes sit on 5 crisp, non-overlapping Z bands for predictable single-extruder or Bambu AMS printing (`Water / Base` -> `Land` -> `Parks` -> `Roads & Frame` -> `Buildings & Title`).
+   - Supports whole-city radii up to `25 km` (`30 km` CLI) via 3-tier Overpass queries (`v3n <= 1.6 km`, `v3d <= 4.5 km`, `v3c > 4.5 km` fetching tagged landmark buildings and arterial roads only).
+   - `SimplifyMode` (`Auto`, `Off`, `Light`, `Strong`) drops sub-nozzle tiny buildings and applies a 1-cell morphological closing to merge unprintable micro-alleys into solid blocks.
+   - `AreaMask` (populated from Nominatim GeoJSON `Polygon`/`MultiPolygon` boundaries or drawn interactively with the 2D `Mask` tool) supports `RecessedBase` (default single-shell printability), `FlatSurround` (border-traced), and `Cutout` (city-shaped plaque with optional raised perimeter rim), plus keep/exclude inversion and per-layer toggles (`Buildings`, `Roads`, `Minor`, `Parks`, `Water`).
+   - Default `PrinterProfile.bed_max_mm` is `256.0 mm` (Bambu Lab X1C), and linear features / stroke font glyphs (`font.blood`) are capsule-rasterized at `>= min_feature_mm` (default `max(2 * nozzle_mm, 0.80 mm)`).
 3. **DFM Sanitizer (`dfm.blood`)**:
    - Retains only the largest 4-connected occupied component (`layers > 0`) to eliminate floating islands.
    - Raises all occupied cells to at least `min_base_mm`.

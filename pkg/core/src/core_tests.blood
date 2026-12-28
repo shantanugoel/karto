@@ -373,6 +373,100 @@ test "swap plan recolor switches palette without rebuilding geometry" {
     assert plan.bands[4].rgb == m_bldg
 }
 
+test "nominatim geojson boundary parsing supports Polygon and MultiPolygon" {
+    let json = r#"[
+        {
+            "display_name": "Manhattan, New York, USA",
+            "name": "Manhattan",
+            "lat": "40.7580",
+            "lon": "-73.9855",
+            "boundingbox": ["40.7000", "40.8200", "-74.0200", "-73.9300"],
+            "geojson": {
+                "type": "Polygon",
+                "coordinates": [[[-74.01, 40.71], [-73.96, 40.71], [-73.96, 40.80], [-74.01, 40.80], [-74.01, 40.71]]]
+            }
+        },
+        {
+            "display_name": "Islands, Example",
+            "name": "Islands",
+            "lat": "12.9716",
+            "lon": "77.5946",
+            "geojson": {
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [[[77.55, 12.94], [77.62, 12.94], [77.62, 13.00], [77.55, 12.94]]],
+                    [[[77.63, 12.95], [77.66, 12.95], [77.65, 12.98], [77.63, 12.95]]]
+                ]
+            }
+        }
+    ]"#
+    let hits = parse_nominatim_json(json)?
+    assert hits.len() == 2u64
+    assert hits[0].boundary is .Some(_)
+    if hits[0].boundary is .Some(b) {
+        assert b.polygons.len() == 1u64
+        assert b.polygons[0].len() == 5u64
+        let sr = b.suggested_radius_m(hits[0].coord)
+        assert sr > 5000.0 && sr < 15000.0
+    }
+    assert hits[1].boundary is .Some(_)
+    if hits[1].boundary is .Some(b) {
+        assert b.polygons.len() == 2u64
+    }
+}
+
+test "area masks, outer modes, simplification, and feature toggles stay manifold" {
+    let center = GeoCoord.new(40.7580, -73.9855)
+    let map = sample_demo_map(center)
+    let poly: Vec<GeoCoord> = [
+        unproject_m(center, -280.0, -240.0),
+        unproject_m(center, 260.0, -210.0),
+        unproject_m(center, 310.0, 220.0),
+        unproject_m(center, -220.0, 270.0),
+        unproject_m(center, -280.0, -240.0),
+    ]
+    let modes: [OuterMode; 3] = [.RecessedBase, .FlatSurround, .Cutout]
+    for mode in modes {
+        let mask = AreaMask { name: "TEST", polygons: [poly.clone()], exclude: false, outer_mode: mode }
+        let cfg = BuildConfig {
+            center
+            radius_m: 420.0
+            size_mm: 80.0
+            cell_mm: 0.55
+            simplify: .Strong
+            mask: .Some(move mask)
+            title: "MASK"
+            ..BuildConfig {}
+        }
+        let (hf, _, _) = build_heightfield(map, cfg)
+        let _ = sanitize_heightfield(mut hf, cfg.profile)
+        let r = verify_mesh(mesh_heightfield(hf), cfg.profile)
+        assert r.passed
+        assert r.watertight
+        assert r.manifold_edges
+        assert r.manifold_vertices
+        assert r.overhang_tris == 0u64
+    }
+
+    // Exclude mask + roads/water only (no buildings).
+    let ex_mask = AreaMask { name: "HOLE", polygons: [poly.clone()], exclude: true, outer_mode: .RecessedBase }
+    let cfg2 = BuildConfig {
+        center
+        radius_m: 420.0
+        size_mm: 80.0
+        cell_mm: 0.55
+        show_buildings: false
+        show_minor_roads: false
+        mask: .Some(move ex_mask)
+        ..BuildConfig {}
+    }
+    let (hf2, _, _) = build_heightfield(map, cfg2)
+    let _ = sanitize_heightfield(mut hf2, cfg2.profile)
+    let r2 = verify_mesh(mesh_heightfield(hf2), cfg2.profile)
+    assert r2.passed
+    assert PrinterProfile.default().bed_max_mm == 256.0
+}
+
 test "font layout enforces printable stroke width" {
     let layout = layout_title("TOKYO 2026", 80.0, 9.0, 0.6)
     assert layout is .Some(_)

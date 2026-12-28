@@ -12,10 +12,15 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("Generate options:\n")
     msg.push("  --place NAME        Geocode place via Nominatim (e.g. \"Shibuya, Tokyo\")\n")
     msg.push("  --lat F64 --lon F64 Explicit center coordinates\n")
-    msg.push("  --radius M          Selection radius in meters (default: 400)\n")
+    msg.push("  --radius M          Selection radius in meters (default: 400, up to 30000)\n")
     msg.push("  --bearing DEG       Rotate map CCW in degrees (default: 0)\n")
     msg.push("  --size MM           Plaque outer size in mm (default: 120)\n")
     msg.push("  --shape S           rect | rounded | circle | hex | oct (default: rounded)\n")
+    msg.push("  --simplify M        auto | off | light | strong (default: auto)\n")
+    msg.push("  --outer M           base | flat | cutout for --use-boundary (default: base)\n")
+    msg.push("  --use-boundary      Mask plaque to Nominatim place boundary polygon\n")
+    msg.push("  --no-buildings      Omit buildings (roads/parks/water plaque)\n")
+    msg.push("  --no-minor-roads    Keep major arterial roads only\n")
     msg.push("  --no-frame          Omit raised border frame (edge-to-edge tile)\n")
     msg.push("  --nozzle MM         Nozzle diameter in mm (default: 0.4)\n")
     msg.push("  --layer-height MM   Layer height in mm (default: 0.2)\n")
@@ -179,6 +184,12 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
     let bearing_deg: f64 = 0.0
     let size_mm: f64 = 120.0
     let shape = core.PlaqueShape.Rounded
+    let simplify = core.SimplifyMode.Auto
+    let outer_mode = core.OuterMode.RecessedBase
+    let use_boundary = false
+    let show_buildings = true
+    let show_minor_roads = true
+    let active_mask: Option<core.AreaMask> = .None
     let show_frame = true
     let nozzle: f64 = 0.4
     let lh: f64 = 0.2
@@ -212,6 +223,22 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
                 shape = core.PlaqueShape.from_name(v) ?? shape
                 i = i + 2u64
             } else { i = i + 1u64 }
+        } else if a == "--simplify" {
+            if flag_val(args, i) is .Some(v) {
+                simplify = core.SimplifyMode.from_name(v) ?? simplify
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if a == "--outer" {
+            if flag_val(args, i) is .Some(v) {
+                outer_mode = core.OuterMode.from_name(v) ?? outer_mode
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if a == "--use-boundary" {
+            use_boundary = true; i = i + 1u64
+        } else if a == "--no-buildings" {
+            show_buildings = false; i = i + 1u64
+        } else if a == "--no-minor-roads" {
+            show_minor_roads = false; i = i + 1u64
         } else if a == "--nozzle" {
             if flag_val(args, i) is .Some(v) { nozzle = parse_f64_flag(v, "--nozzle") catch { _ => nozzle }; i = i + 2u64 } else { i = i + 1u64 }
         } else if a == "--layer-height" {
@@ -276,6 +303,22 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
                 }
                 center = hits[0].coord
                 if title.len() == 0u64 { label = hits[0].short_name.clone() }
+                if use_boundary {
+                    if hits[0].boundary is .Some(b) {
+                        center = b.bbox_center()
+                        active_mask = .Some(core.AreaMask {
+                            name: hits[0].short_name.clone()
+                            polygons: b.polygons.clone()
+                            exclude: false
+                            outer_mode
+                        })
+                        if radius_m == 400.0 {
+                            radius_m = b.suggested_radius_m(center)
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln("warning: no polygon boundary returned for '$place'; using standard crop")
+                    }
+                }
                 std.sys.Stdio.eprintln("Resolved '$place' -> ${hits[0].display_name} (${core.fmt_fixed(center.lat, 5u64)}, ${core.fmt_fixed(center.lon, 5u64)})")
             } else if !has_lat || !has_lon {
                 std.sys.Stdio.eprintln("error: provide --place, --lat/--lon, --input, or --demo")
@@ -307,6 +350,10 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             show_frame
             building_scale: b_scale
             bearing_deg
+            simplify
+            show_buildings
+            show_minor_roads
+            mask: move active_mask
             title
             profile: prof
             theme

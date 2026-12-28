@@ -305,6 +305,73 @@ pub fn parse_overpass_json(json_str: str) -> OsmMap fails { CoreError } {
     out
 }
 
+priv fn parse_geojson_ring(arr: view std.json.Value) -> Vec<GeoCoord> {
+    let out: Vec<GeoCoord> = []
+    if !arr.is_array() { return out }
+    for i in 0..arr.len() {
+        let .Some(pt) = arr.at_view(i) else { continue }
+        if !pt.is_array() || pt.len() < 2u64 { continue }
+        let .Some(lon_v) = pt.at_view(0u64) else { continue }
+        let .Some(lat_v) = pt.at_view(1u64) else { continue }
+        let lon = lon_v.as_f64() ?? continue
+        let lat = lat_v.as_f64() ?? continue
+        if std.f64.is_finite(lat) && std.f64.is_finite(lon) {
+            out.push(GeoCoord { lat, lon })
+        }
+    }
+    out
+}
+
+priv fn parse_nominatim_boundary(item: view std.json.Value, center: GeoCoord) -> Option<RegionBoundary> {
+    let .Some(gj) = item.get_view("geojson") else { return .None }
+    let .Some(tv) = gj.get_view("type") else { return .None }
+    let gj_type = tv.as_str_view() ?? ""
+    let .Some(coords) = gj.get_view("coordinates") else { return .None }
+    if !coords.is_array() { return .None }
+    let polys: Vec<Vec<GeoCoord>> = []
+    if gj_type == "Polygon" {
+        if coords.at_view(0u64) is .Some(outer_arr) {
+            let ring = parse_geojson_ring(outer_arr)
+            if ring.len() >= 3u64 { polys.push(move ring) }
+        }
+    } else if gj_type == "MultiPolygon" {
+        for p in 0..coords.len() {
+            if coords.at_view(p) is .Some(poly_arr) {
+                if poly_arr.at_view(0u64) is .Some(outer_arr) {
+                    let ring = parse_geojson_ring(outer_arr)
+                    if ring.len() >= 3u64 { polys.push(move ring) }
+                }
+            }
+        }
+    } else {
+        return .None
+    }
+    if polys.len() == 0u64 { return .None }
+
+    let bbox = if item.get_view("boundingbox") is .Some(bb) && bb.is_array() && bb.len() >= 4u64 {
+        let s = std.num.parse_f64(bb.at_view(0u64)?.as_str_view() ?? "") catch { _ => center.lat - 0.01 }
+        let n = std.num.parse_f64(bb.at_view(1u64)?.as_str_view() ?? "") catch { _ => center.lat + 0.01 }
+        let w = std.num.parse_f64(bb.at_view(2u64)?.as_str_view() ?? "") catch { _ => center.lon - 0.01 }
+        let e = std.num.parse_f64(bb.at_view(3u64)?.as_str_view() ?? "") catch { _ => center.lon + 0.01 }
+        GeoBBox { south: s, west: w, north: n, east: e }
+    } else {
+        let s = polys[0][0].lat
+        let n = polys[0][0].lat
+        let w = polys[0][0].lon
+        let e = polys[0][0].lon
+        for ring in polys {
+            for c in ring {
+                if c.lat < s { s = c.lat }
+                if c.lat > n { n = c.lat }
+                if c.lon < w { w = c.lon }
+                if c.lon > e { e = c.lon }
+            }
+        }
+        GeoBBox { south: s, west: w, north: n, east: e }
+    }
+    .Some(RegionBoundary { polygons: move polys, bbox })
+}
+
 /// Parses a Nominatim JSON search response into `GeoSearchResult` entries.
 pub fn parse_nominatim_json(json_str: str) -> Vec<GeoSearchResult> fails { CoreError } {
     let root = std.json.Value.parse(json_str) catch { e =>
@@ -338,10 +405,13 @@ pub fn parse_nominatim_json(json_str: str) -> Vec<GeoSearchResult> fails { CoreE
             let parts = display.split(",")
             if parts.len() > 0 { parts[0].trim() } else { display.clone() }
         }
+        let coord = GeoCoord { lat, lon }
+        let boundary = parse_nominatim_boundary(item, coord)
         out.push(GeoSearchResult {
             display_name: move display
             short_name: move short
-            coord: GeoCoord { lat, lon }
+            coord
+            boundary: move boundary
         })
     }
     out

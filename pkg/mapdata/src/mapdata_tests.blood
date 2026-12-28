@@ -64,6 +64,19 @@ test "overpass falls back to secondary mirror on 429" {
     }
 }
 
+test "overpass query adapts across neighborhood, district, and city tiers" {
+    let bb = core.GeoBBox { south: 12.90, west: 77.50, north: 13.05, east: 77.68 }
+    let qn = build_overpass_query_for_radius(bb, 600.0)
+    let qd = build_overpass_query_for_radius(bb, 2500.0)
+    let qc = build_overpass_query_for_radius(bb, 10000.0)
+    assert qn.contains("way[\"highway\"](")
+    assert qd.contains("residential")
+    assert qc.contains("building:levels")
+    assert qc.contains("[timeout:50]")
+    assert quantize_cache_key(bb, 600.0) != quantize_cache_key(bb, 2500.0)
+    assert quantize_cache_key(bb, 2500.0) != quantize_cache_key(bb, 10000.0)
+}
+
 test "url_encode escapes spaces and special characters" {
     let enc = url_encode("San Francisco, CA")
     assert enc == "San%20Francisco%2C%20CA"

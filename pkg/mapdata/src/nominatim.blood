@@ -8,7 +8,7 @@ pub fn search_places(query: str, opts: FetchOpts) -> Vec<core.GeoSearchResult> n
     if trimmed.len() == 0 {
         return []
     }
-    let cache_key = "nominatim/${hash_key_hex(trimmed)}.json"
+    let cache_key = "nominatim_v2/${hash_key_hex(trimmed)}.json"
     if opts.use_cache && !opts.refresh {
         if MapCache.read(cache_key, NOMINATIM_TTL_S, opts.offline) is .Some(cached) {
             let text = std.text.from_utf8_slice(cached.view_of()) catch { _ =>
@@ -20,7 +20,7 @@ pub fn search_places(query: str, opts: FetchOpts) -> Vec<core.GeoSearchResult> n
     if opts.offline {
         fail MapIoError.OfflineMiss { msg: "place search '$trimmed' not in offline cache" }
     }
-    let url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${url_encode(trimmed)}"
+    let url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&polygon_geojson=1&polygon_threshold=0.0008&q=${url_encode(trimmed)}"
     let resp = MapHttp.get_bytes(url, DEFAULT_USER_AGENT, opts.timeout_s)?
     if resp.status == 429u64 {
         fail MapIoError.RateLimited { msg: "Nominatim rate limited (HTTP 429)" }

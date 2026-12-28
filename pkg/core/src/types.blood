@@ -200,7 +200,7 @@ pub struct PrinterProfile {
     pub min_feature_mm: f64 = 0.8
     pub min_base_mm: f64 = 1.2
     pub min_relief_layers: u16 = 2u16
-    pub bed_max_mm: f64 = 220.0
+    pub bed_max_mm: f64 = 256.0
     pub max_aspect_ratio: f64 = 6.0
 }
 
@@ -219,9 +219,98 @@ pub fn PrinterProfile.for_nozzle(nozzle_mm: f64, layer_height_mm: f64) -> Printe
         min_feature_mm: min_feat
         min_base_mm: min_base
         min_relief_layers: 2u16
-        bed_max_mm: 220.0
+        bed_max_mm: 256.0
         max_aspect_ratio: 6.0
     }
+}
+
+/// Detail simplification preset for whole-city maps or dense urban cores.
+@derive(Copy, Eq, Show)
+pub enum SimplifyMode {
+    Auto
+    Off
+    Light
+    Strong
+}
+
+pub fn SimplifyMode.label(m: SimplifyMode) -> str {
+    match m {
+        .Auto => "Auto"
+        .Off => "Off"
+        .Light => "Light"
+        .Strong => "Strong"
+    }
+}
+
+pub fn SimplifyMode.from_name(name: str) -> Option<SimplifyMode> {
+    let low = name.trim()
+    if low == "auto" || low == "Auto" {
+        .Some(.Auto)
+    } else if low == "off" || low == "Off" || low == "none" {
+        .Some(.Off)
+    } else if low == "light" || low == "Light" {
+        .Some(.Light)
+    } else if low == "strong" || low == "Strong" || low == "city" {
+        .Some(.Strong)
+    } else {
+        .None
+    }
+}
+
+/// How to render the area outside a selected region boundary or custom mask.
+@derive(Copy, Eq, Show)
+pub enum OuterMode {
+    RecessedBase
+    FlatSurround
+    Cutout
+}
+
+pub fn OuterMode.label(m: OuterMode) -> str {
+    match m {
+        .RecessedBase => "Base"
+        .FlatSurround => "Flat"
+        .Cutout => "Cutout"
+    }
+}
+
+pub fn OuterMode.from_name(name: str) -> Option<OuterMode> {
+    let low = name.trim()
+    if low == "base" || low == "recessed" || low == "RecessedBase" || low == "Base" {
+        .Some(.RecessedBase)
+    } else if low == "flat" || low == "surround" || low == "FlatSurround" || low == "Flat" {
+        .Some(.FlatSurround)
+    } else if low == "cutout" || low == "cut" || low == "Cutout" {
+        .Some(.Cutout)
+    } else {
+        .None
+    }
+}
+
+/// Geographic boundary polygon(s) for an arbitrary named region (city, borough, district).
+@derive(Eq, Show)
+pub struct RegionBoundary {
+    pub polygons: Vec<Vec<GeoCoord>>
+    pub bbox: GeoBBox
+}
+
+pub fn RegionBoundary.bbox_center(b: RegionBoundary) -> GeoCoord {
+    GeoCoord.new((b.bbox.south + b.bbox.north) * 0.5, (b.bbox.west + b.bbox.east) * 0.5)
+}
+
+pub fn RegionBoundary.suggested_radius_m(b: RegionBoundary, center: GeoCoord) -> f64 {
+    let (w, s) = project_m(center, GeoCoord.new(b.bbox.south, b.bbox.west))
+    let (e, n) = project_m(center, GeoCoord.new(b.bbox.north, b.bbox.east))
+    let span = std.f64.max(std.f64.abs(e - w), std.f64.abs(n - s))
+    std.f64.clamp(span * 0.5 * 1.12, 250.0, 25000.0)
+}
+
+/// Active polygon mask (either a fetched region boundary or a user-drawn polygon).
+@derive(Eq, Show)
+pub struct AreaMask {
+    pub name: str = ""
+    pub polygons: Vec<Vec<GeoCoord>> = []
+    pub exclude: bool = false
+    pub outer_mode: OuterMode = .RecessedBase
 }
 
 /// Full configuration for building a printable map plaque.
@@ -238,6 +327,13 @@ pub struct BuildConfig {
     pub building_scale: f64 = 1.0
     pub max_height_mm: f64 = 14.0
     pub bearing_deg: f64 = 0.0
+    pub simplify: SimplifyMode = .Auto
+    pub show_buildings: bool = true
+    pub show_roads: bool = true
+    pub show_minor_roads: bool = true
+    pub show_parks: bool = true
+    pub show_water: bool = true
+    pub mask: Option<AreaMask> = .None
     pub title: str = ""
     pub profile: PrinterProfile = PrinterProfile {}
     pub theme: ColorTheme = .ClassicCarto
@@ -250,8 +346,8 @@ pub fn BuildConfig.validate(cfg: BuildConfig) fails { CoreError } {
     if !std.f64.is_finite(cfg.center.lon) || cfg.center.lon < -180.0 || cfg.center.lon > 180.0 {
         fail CoreError.InvalidConfig { msg: "longitude must be between -180 and 180" }
     }
-    if !std.f64.is_finite(cfg.radius_m) || cfg.radius_m < 25.0 || cfg.radius_m > 25000.0 {
-        fail CoreError.InvalidConfig { msg: "radius_m must be between 25 and 25000" }
+    if !std.f64.is_finite(cfg.radius_m) || cfg.radius_m < 25.0 || cfg.radius_m > 30000.0 {
+        fail CoreError.InvalidConfig { msg: "radius_m must be between 25 and 30000" }
     }
     if !std.f64.is_finite(cfg.size_mm) || cfg.size_mm < 30.0 || cfg.size_mm > 400.0 {
         fail CoreError.InvalidConfig { msg: "size_mm must be between 30 and 400" }
@@ -337,6 +433,7 @@ pub struct GeoSearchResult {
     pub display_name: str
     pub short_name: str
     pub coord: GeoCoord
+    pub boundary: Option<RegionBoundary> = .None
 }
 
 /// Format a floating-point number with `decimals` digits after the decimal point.
@@ -367,6 +464,7 @@ pub fn fmt_fixed(v: f64, decimals: u64) -> str {
 /// Format a swap plan into a concise slicer-ready text guide.
 pub fn LayerSwapPlan.format_guide(plan: LayerSwapPlan) -> str {
     let out = "Filament Layer-Swap Schedule (layer height ${fmt_fixed(plan.layer_height_mm, 2)} mm, ${plan.total_layers} layers)\n"
+    out.push("Tip: Use Pause at Layer (single extruder) or Height Range Color Painting (Bambu Studio / AMS).\n")
     for i in 0..plan.bands.len() {
         let b = plan.bands[i]
         let prefix = if i == 0 { "  Start " } else { "  Swap  " }
