@@ -16,6 +16,7 @@ test "studio headless UI builds demo map, switches tabs, and scrubs layers" {
     st.build_from_map(demo, "DEMO CITY")
     assert st.has_model
     assert st.tab is .Preview3d
+    assert st.last_hf is .Some(_)
     assert st.report is .Some(_)
     if st.report is .Some(r) {
         assert r.passed
@@ -85,7 +86,7 @@ test "large radius, 5 shapes, frame toggle, and smooth trackpad wheel zoom" {
     let st = StudioState.new_default("/tmp/mapto3d-test-cache")
     studio_on_pure(mut st, .SetRadiusQuick(5000.0))
     assert st.radius_m == 5000.0
-    assert st.zoom <= 13u32
+    assert st.zoom_f <= 13.0
 
     studio_on_pure(mut st, .SetShape(3u64))
     assert shape_from_idx(st.shape_idx) is .Hexagon
@@ -94,12 +95,14 @@ test "large radius, 5 shapes, frame toggle, and smooth trackpad wheel zoom" {
     studio_on_pure(mut st, .ToggleFrame)
     assert !st.show_frame
 
-    // Small precise trackpad wheel delta should not jump zoom immediately.
-    let z0 = st.zoom
+    // Smooth fractional wheel zoom produces fine steps instead of jarring integer jumps.
+    let z0 = st.zoom_f
     studio_on_pure(mut st, .MapWheel { dy: -4.0, precise: true })
-    assert st.zoom == z0
+    assert st.zoom_f > z0
+    assert st.zoom_f - z0 < 0.1
     studio_on_pure(mut st, .MapWheel { dy: -20.0, precise: true })
-    assert st.zoom == z0 + 1u32
+    assert st.zoom_f > z0 + 0.1
+    assert st.zoom_f < z0 + 0.5
 }
 
 test "3D pan tool, map bearing rotation, rotated pan drag, and finer detail presets" {
@@ -157,32 +160,33 @@ test "compact sidebar draws cleanly at minimum and default window sizes" {
 test "zoom link vs lock area, city zoom z=6, region boundary selection, and custom mask tool" {
     let st = StudioState.new_default("/tmp/mapto3d-test-cache")
     let r0 = st.radius_m
-    let z0 = st.zoom
+    let z0 = st.zoom_f
 
-    // Linked zoom adjusts radius with zoom so crop stays framed.
+    // Linked zoom adjusts radius smoothly with fractional zoom so crop stays framed.
     studio_on_pure(mut st, .ZoomIn)
-    assert st.zoom == z0 + 1u32
+    assert st.zoom_f > z0
+    assert st.zoom_f - z0 < 0.5
     assert st.radius_m < r0
 
     // Locked area lets user zoom freely with zero snap-back.
     studio_on_pure(mut st, .ToggleLockArea)
     assert st.lock_area
     let r_locked = st.radius_m
-    let z_locked = st.zoom
+    let z_locked = st.zoom_f
     studio_on_pure(mut st, .ZoomOut)
-    assert st.zoom == z_locked - 1u32
+    assert st.zoom_f < z_locked
     assert st.radius_m == r_locked
 
     // Slider radius never silently yanks zoom.
     studio_on_pure(mut st, .SetRadius(20000.0))
     assert st.radius_m == 20000.0
-    assert st.zoom == z_locked - 1u32
+    assert st.zoom_f == z_locked - 0.4
 
-    // Can zoom all the way out to city scale z=6.
-    for _ in 0u64..12u64 {
+    // Can zoom all the way out to city scale z=6.0.
+    for _ in 0u64..30u64 {
         studio_on_pure(mut st, .ZoomOut)
     }
-    assert st.zoom == 6u32
+    assert st.zoom_f == 6.0
 
     // Selecting a search hit with a boundary auto-sets active_mask, radius, and zoom.
     let center = core.GeoCoord.new(40.7580, -73.9855)
@@ -229,13 +233,21 @@ test "zoom link vs lock area, city zoom z=6, region boundary selection, and cust
     assert st.draft_mask_pts.len() == 0u64
     assert st.map_tool_idx == 0u64
 
-    // Simplification & feature toggles.
+    // Simplification, feature toggles, Bambu AMS & terrain options.
     studio_on_pure(mut st, .SetSimplify(3u64))
     assert simplify_from_idx(st.simplify_idx) is .Strong
     studio_on_pure(mut st, .ToggleBuildings)
     assert !st.show_buildings
     studio_on_pure(mut st, .ToggleMinorRoads)
     assert !st.show_minor_roads
+    studio_on_pure(mut st, .ToggleTerrain)
+    assert st.use_terrain
+    studio_on_pure(mut st, .ToggleAms4Color)
+    assert !st.ams_4color
+    studio_on_pure(mut st, .ToggleCoords)
+    assert !st.show_coords
+    assert theme_from_idx(0u64) is .Architect
+    assert theme_from_idx(1u64) is .Terracotta
 }
 
 test "slugify_filename creates clean STL stems" {

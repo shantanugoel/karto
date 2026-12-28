@@ -250,7 +250,7 @@ test "end-to-end Overpass JSON fixture builds DFM-passing STL" {
     let (hf, plan, _) = build_heightfield(map, cfg)
     let _ = sanitize_heightfield(mut hf, cfg.profile)
     assert count_checkerboard_pinches(hf) == 0u64
-    assert plan.bands.len() >= 5u64
+    assert plan.bands.len() == 4u64
     let mesh = mesh_heightfield(hf)
     let stl_bytes = encode_binary_stl(mesh, "fixture")
     let decoded = decode_stl(stl_bytes.view_of())?
@@ -308,7 +308,7 @@ test "demo map builds cleanly for all plaque shapes" {
     let _ = sanitize_heightfield(mut hf2, fcfg.profile)
     let r2 = verify_mesh(mesh_heightfield(hf2), fcfg.profile)
     assert r2.passed
-    assert plan2.bands.len() >= 5u64
+    assert plan2.bands.len() == 4u64
 }
 
 test "rotated projection aligns bearing vector onto +Y and meshes cleanly" {
@@ -329,6 +329,7 @@ test "rotated projection aligns bearing vector onto +Y and meshes cleanly" {
         cell_mm: 0.55
         bearing_deg: bearing
         shape: .Rounded
+        ams_4color: false
         title: "NYC"
         ..BuildConfig {}
     }
@@ -361,7 +362,7 @@ test "rotated projection aligns bearing vector onto +Y and meshes cleanly" {
 test "swap plan recolor switches palette without rebuilding geometry" {
     let center = GeoCoord.new(40.7580, -73.9855)
     let map = sample_demo_map(center)
-    let cfg = BuildConfig { center, size_mm: 70.0, cell_mm: 0.65, theme: .ClassicCarto, ..BuildConfig {} }
+    let cfg = BuildConfig { center, size_mm: 70.0, cell_mm: 0.65, ams_4color: false, theme: .ClassicCarto, ..BuildConfig {} }
     let (_, plan, _) = build_heightfield(map, cfg)
     assert plan.bands.len() == 5u64
     let orig_water = plan.bands[0].rgb
@@ -371,6 +372,89 @@ test "swap plan recolor switches palette without rebuilding geometry" {
     assert plan.bands[0].rgb == m_water
     assert plan.bands[3].rgb == m_frame
     assert plan.bands[4].rgb == m_bldg
+
+    // Verify 4-color AMS recoloring as well as Architect/Terracotta palettes.
+    let cfg4 = BuildConfig { center, size_mm: 70.0, cell_mm: 0.65, ams_4color: true, theme: .Architect, ..BuildConfig {} }
+    let (_, plan4, _) = build_heightfield(map, cfg4)
+    assert plan4.bands.len() == 4u64
+    plan4.recolor(.Terracotta)
+    let (t_water, _, _, _, t_bldg, t_frame) = ColorTheme.Terracotta.band_colors()
+    assert plan4.bands[0].rgb == t_water
+    assert plan4.bands[2].rgb == t_frame
+    assert plan4.bands[3].rgb == t_bldg
+}
+
+test "multi-color 3MF encoder writes valid ZIP archive with basematerials and components" {
+    let center = GeoCoord.new(35.6595, 139.7005)
+    let map = sample_demo_map(center)
+    let cfg = BuildConfig { center, size_mm: 96.0, cell_mm: 0.70, theme: .Architect, title: "TOKYO", ..BuildConfig {} }
+    let (hf, plan, _) = build_heightfield(map, cfg)
+    let _ = sanitize_heightfield(mut hf, cfg.profile)
+    let bytes = encode_3mf_multicolor(hf, plan, "Tokyo & Shibuya")
+    assert bytes.len() > 1000u64
+    // ZIP local header magic "PK\x03\x04".
+    assert bytes[0] == 0x50u8 && bytes[1] == 0x4Bu8 && bytes[2] == 0x03u8 && bytes[3] == 0x04u8
+    let txt = std.text.from_utf8_lossy(bytes.view_of())
+    assert txt.contains("[Content_Types].xml")
+    assert txt.contains("_rels/.rels")
+    assert txt.contains("3D/3dmodel.model")
+    assert txt.contains("<basematerials")
+    assert txt.contains("<components>")
+    assert txt.contains("Tokyo &amp; Shibuya")
+    assert txt.contains("Buildings &amp; Title")
+}
+
+test "terrain DEM elevation relief and fractional zoom keep mesh manifold" {
+    let center = GeoCoord.new(37.7749, -122.4194)
+    let (wx, wy) = latlon_to_world_px_f(center, 13.45)
+    let back = world_px_to_latlon_f(wx, wy, 13.45)
+    assert std.f64.abs(back.lat - center.lat) < 1e-5
+    assert std.f64.abs(back.lon - center.lon) < 1e-5
+    let zf = zoom_for_radius_f(center.lat, 1200.0, 600.0)
+    assert zf > 11.0 && zf < 16.0
+
+    // Synthetic sloped DEM tile covering San Francisco center.
+    let (cwx, cwy) = latlon_to_world_px(center, 12u32)
+    let tx = std.f64.floor(cwx / 256.0).to_u32()
+    let ty = std.f64.floor(cwy / 256.0).to_u32()
+    let elev = Vec.filled<f32>(256u64 * 256u64, 0.0)
+    for y in 0u64..256u64 {
+        for x in 0u64..256u64 {
+            elev[y * 256u64 + x] = (x.to_f32() * 0.4 + y.to_f32() * 0.2)
+        }
+    }
+    let tg = TerrainGrid { zoom: 12u32, min_tx: tx, min_ty: ty, width_px: 256u64, height_px: 256u64, elev_m: move elev }
+    let map = sample_demo_map(center)
+    let cfg = BuildConfig {
+        center
+        radius_m: 1200.0
+        size_mm: 96.0
+        cell_mm: 0.70
+        use_terrain: true
+        terrain_exaggeration: 2.2
+        title: "SF HILLS"
+        ..BuildConfig {}
+    }
+    let (hf_flat, _, _) = build_heightfield(map, cfg)
+    let (hf_topo, _, _) = build_heightfield_with_terrain(map, .Some(tg), cfg)
+    assert hf_topo.max_layer() > hf_flat.max_layer()
+    let _ = sanitize_heightfield(mut hf_topo, cfg.profile)
+    let r = verify_mesh(mesh_heightfield(hf_topo), cfg.profile)
+    assert r.passed
+    assert r.watertight
+    assert r.manifold_edges
+    assert r.manifold_vertices
+    assert r.overhang_tris == 0u64
+    assert r.euler_char == 2
+}
+
+test "subtitle layout renders compact coordinate strings" {
+    let sub = layout_subtitle("37.775 N  122.419 W", 80.0, 4.0, 0.6)
+    assert sub is .Some(_)
+    if sub is .Some(l) {
+        assert l.segments.len() > 15u64
+        assert l.height_mm <= 3.31
+    }
 }
 
 test "nominatim geojson boundary parsing supports Polygon and MultiPolygon" {

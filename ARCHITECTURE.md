@@ -22,7 +22,12 @@ Direct extrusion of raw OpenStreetMap polygons produces self-intersections, sliv
    - Supports whole-city radii up to `25 km` (`30 km` CLI) via 3-tier Overpass queries (`v3n <= 1.6 km`, `v3d <= 4.5 km`, `v3c > 4.5 km` fetching tagged landmark buildings and arterial roads only).
    - `SimplifyMode` (`Auto`, `Off`, `Light`, `Strong`) drops sub-nozzle tiny buildings and applies a 1-cell morphological closing to merge unprintable micro-alleys into solid blocks.
    - `AreaMask` (populated from Nominatim GeoJSON `Polygon`/`MultiPolygon` boundaries or drawn interactively with the 2D `Mask` tool) supports `RecessedBase` (default single-shell printability), `FlatSurround` (border-traced), and `Cutout` (city-shaped plaque with optional raised perimeter rim), plus keep/exclude inversion and per-layer toggles (`Buildings`, `Roads`, `Minor`, `Parks`, `Water`).
-   - Default `PrinterProfile.bed_max_mm` is `256.0 mm` (Bambu Lab X1C), and linear features / stroke font glyphs (`font.blood`) are capsule-rasterized at `>= min_feature_mm` (default `max(2 * nozzle_mm, 0.80 mm)`).
+   - Default `PrinterProfile.bed_max_mm` is `256.0 mm` (Bambu Lab X1C) and `min_base_mm` is `2.0 mm` for warp resistance. Curated matte palettes include `Architect` and `Terracotta` alongside `Carto`, `Nordic`, `Topo`, and `Mono`.
+   - Default `ams_4color` maps to 4 filament bands (`Water / Base`, `Land & Parks`, `Roads & Frame`, `Buildings & Title`) for standard 4-slot Bambu AMS setups; `5-Band` (`--5color`) separates green `Parks` into its own band.
+   - `bevel_frame` adds a 2-step 45-degree chamfered outer frame bezel, `show_coords` embosses a lat/lon subtitle below the main title, and city-scale builds apply an adaptive skyline boost so skyscrapers read clearly even at whole-city radii.
+   - Optional real topographic DEM relief (`--terrain` / `Hills` toggle) fetches Mapzen Terrarium elevation PNG tiles from AWS Open Data (`mapdata.fetch_terrain_grid`) and layers quantized terrain elevation smoothly under roads, parks, and buildings.
+   - `threemf.blood` writes pure-Blood multi-color `.3mf` archives (monotone Z-band heightfield slabs under `<basematerials>` + `<components>`) ready for Bambu Studio / AMS.
+   - The 2D map selector uses continuous fractional Web Mercator zoom (`zoom_f` in `6.0..18.0`) with bilinear tile interpolation for silky trackpad/wheel zooming.
 3. **DFM Sanitizer (`dfm.blood`)**:
    - Retains only the largest 4-connected occupied component (`layers > 0`) to eliminate floating islands.
    - Raises all occupied cells to at least `min_base_mm`.

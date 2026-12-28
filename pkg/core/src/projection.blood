@@ -57,10 +57,10 @@ pub fn project_mm(center: GeoCoord, radius_m: f64, inner_size_mm: f64, coord: Ge
     (half + east * scale, half + north * scale)
 }
 
-/// Web Mercator world pixel coordinates at zoom `z` (256 px per tile).
-pub fn latlon_to_world_px(coord: GeoCoord, zoom: u32) -> (f64, f64) {
+/// Web Mercator world pixel coordinates at continuous fractional zoom `zoom_f` (256 px per tile).
+pub fn latlon_to_world_px_f(coord: GeoCoord, zoom_f: f64) -> (f64, f64) {
     let lat_c = std.f64.clamp(coord.lat, -85.05112878, 85.05112878)
-    let n = std.f64.pow(2.0, zoom.to_f64()) * 256.0
+    let n = std.f64.pow(2.0, zoom_f) * 256.0
     let wx = ((coord.lon + 180.0) / 360.0) * n
     let lat_r = lat_c * DEG_TO_RAD
     let merc = std.f64.ln(std.f64.tan(lat_r) + 1.0 / std.f64.cos(lat_r))
@@ -68,9 +68,14 @@ pub fn latlon_to_world_px(coord: GeoCoord, zoom: u32) -> (f64, f64) {
     (wx, wy)
 }
 
-/// Inverse of `latlon_to_world_px`.
-pub fn world_px_to_latlon(wx: f64, wy: f64, zoom: u32) -> GeoCoord {
-    let n = std.f64.pow(2.0, zoom.to_f64()) * 256.0
+/// Web Mercator world pixel coordinates at integer zoom `z` (256 px per tile).
+pub fn latlon_to_world_px(coord: GeoCoord, zoom: u32) -> (f64, f64) {
+    latlon_to_world_px_f(coord, zoom.to_f64())
+}
+
+/// Inverse of `latlon_to_world_px_f`.
+pub fn world_px_to_latlon_f(wx: f64, wy: f64, zoom_f: f64) -> GeoCoord {
+    let n = std.f64.pow(2.0, zoom_f) * 256.0
     let wrapped_x = std.f64.rem_euclid(wx, n)
     let lon = (wrapped_x / n) * 360.0 - 180.0
     let y_norm = std.f64.clamp(wy / n, 0.0, 1.0)
@@ -79,26 +84,34 @@ pub fn world_px_to_latlon(wx: f64, wy: f64, zoom: u32) -> GeoCoord {
     GeoCoord { lat: std.f64.clamp(lat, -85.05112878, 85.05112878), lon }
 }
 
-/// Ground meters per Web Mercator pixel at `lat` and `zoom`.
-pub fn meters_per_pixel(lat: f64, zoom: u32) -> f64 {
+/// Inverse of `latlon_to_world_px`.
+pub fn world_px_to_latlon(wx: f64, wy: f64, zoom: u32) -> GeoCoord {
+    world_px_to_latlon_f(wx, wy, zoom.to_f64())
+}
+
+/// Ground meters per Web Mercator pixel at `lat` and continuous fractional `zoom_f`.
+pub fn meters_per_pixel_f(lat: f64, zoom_f: f64) -> f64 {
     let lat_c = std.f64.clamp(lat, -85.0, 85.0)
     let circ = 2.0 * std.f64.PI * 6378137.0
-    let denom = std.f64.pow(2.0, zoom.to_f64()) * 256.0
+    let denom = std.f64.pow(2.0, zoom_f) * 256.0
     circ * std.f64.cos(lat_c * DEG_TO_RAD) / denom
+}
+
+/// Ground meters per Web Mercator pixel at `lat` and `zoom`.
+pub fn meters_per_pixel(lat: f64, zoom: u32) -> f64 {
+    meters_per_pixel_f(lat, zoom.to_f64())
+}
+
+/// Exact fractional Web Mercator zoom so `radius_m` fills ~68% of `view_min_px`.
+pub fn zoom_for_radius_f(lat: f64, radius_m: f64, view_min_px: f64) -> f64 {
+    let lat_c = std.f64.clamp(lat, -85.0, 85.0)
+    let target_mpp = std.f64.max(0.05, (radius_m * 2.0) / std.f64.max(120.0, view_min_px * 0.68))
+    let circ = 2.0 * std.f64.PI * 6378137.0
+    let ratio = std.f64.max(1.0, (circ * std.f64.cos(lat_c * DEG_TO_RAD)) / (256.0 * target_mpp))
+    std.f64.clamp(std.f64.ln(ratio) / 0.6931471805599453, 6.0, 18.0)
 }
 
 /// Choose a sensible Web Mercator zoom level so `radius_m` fills roughly half the viewport.
 pub fn zoom_for_radius(lat: f64, radius_m: f64, view_min_px: f64) -> u32 {
-    let target_mpp = (radius_m * 2.0) / std.f64.max(120.0, view_min_px * 0.62)
-    let best: u32 = 14u32
-    let best_err: f64 = 1e9
-    for z in 6u32..=18u32 {
-        let mpp = meters_per_pixel(lat, z)
-        let err = std.f64.abs(std.f64.ln(mpp / target_mpp))
-        if err < best_err {
-            best_err = err
-            best = z
-        }
-    }
-    best
+    std.f64.round(zoom_for_radius_f(lat, radius_m, view_min_px)).to_u32()
 }

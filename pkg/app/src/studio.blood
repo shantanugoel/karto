@@ -59,6 +59,9 @@ pub enum StudioMsg {
     ToggleMinorRoads
     ToggleParks
     ToggleWater
+    ToggleTerrain
+    ToggleAms4Color
+    ToggleCoords
     ToggleFrame
     SetNozzle(u64)
     SetLayerHeight(u64)
@@ -80,6 +83,7 @@ pub enum StudioMsg {
     ToggleWireframe
     ExportEdit(ui.FieldChange)
     ExportStl
+    Export3mf
 }
 
 @derive(Copy, Eq, Show)
@@ -91,6 +95,7 @@ pub enum PendingIo {
     BuildLive
     BuildDemo
     ExportStl
+    Export3mf
 }
 
 /// Request sent to the background job worker (keeps UI fully responsive during HTTP + meshing).
@@ -112,6 +117,7 @@ pub enum JobRes {
     BuildDone {
         seq: u64
         label: str
+        hf: Option<core.Heightfield>
         mesh: core.Mesh
         report: core.DfmReport
         plan: core.LayerSwapPlan
@@ -159,7 +165,7 @@ pub struct StudioState {
 
     // Selected geographic area and print settings.
     pub center: core.GeoCoord = core.GeoCoord { lat: 35.6595, lon: 139.7005 }
-    pub zoom: u32 = 15u32
+    pub zoom_f: f64 = 15.0
     pub radius_m: f32 = 380.0
     pub lock_area: bool = false
     pub bearing_deg: f32 = 0.0
@@ -172,6 +178,9 @@ pub struct StudioState {
     pub show_minor_roads: bool = true
     pub show_parks: bool = true
     pub show_water: bool = true
+    pub use_terrain: bool = false
+    pub ams_4color: bool = true
+    pub show_coords: bool = true
     pub show_frame: bool = true
     pub nozzle_idx: u64 = 1u64 // 0=0.25, 1=0.40, 2=0.60
     pub layer_idx: u64 = 1u64 // 0=0.12, 1=0.20, 2=0.28
@@ -209,6 +218,7 @@ pub struct StudioState {
     pub building: bool = false
     pub build_seq: u64 = 0u64
     pub model_name: str = ""
+    pub last_hf: Option<core.Heightfield> = .None
     pub mesh: core.Mesh = core.Mesh.empty()
     pub report: Option<core.DfmReport> = .None
     pub swap_plan: Option<core.LayerSwapPlan> = .None
@@ -256,10 +266,12 @@ pub fn shape_from_idx(idx: u64) -> core.PlaqueShape {
 
 pub fn theme_from_idx(idx: u64) -> core.ColorTheme {
     match idx {
-        1u64 => .NordicMinimal
-        2u64 => .Topographic
-        3u64 => .Monochrome
-        _ => .ClassicCarto
+        1u64 => .Terracotta
+        2u64 => .ClassicCarto
+        3u64 => .NordicMinimal
+        4u64 => .Topographic
+        5u64 => .Monochrome
+        _ => .Architect
     }
 }
 
@@ -344,6 +356,9 @@ pub fn StudioState.current_config(s: StudioState) -> core.BuildConfig {
         show_minor_roads: s.show_minor_roads
         show_parks: s.show_parks
         show_water: s.show_water
+        ams_4color: s.ams_4color
+        show_coords: s.show_coords
+        use_terrain: s.use_terrain
         mask: move mask_copy
         title: s.title_field.value.clone()
         profile: prof
@@ -362,9 +377,9 @@ pub fn StudioState.current_osm_key(s: StudioState) -> str {
 
 pub fn StudioState.fit_zoom_to_radius(mut s: StudioState) {
     let min_dim = std.f32.min(s.vp_w, s.vp_h).to_f64()
-    let target_zoom = core.zoom_for_radius(s.center.lat, s.radius_m.to_f64(), std.f64.max(240.0, min_dim))
-    if target_zoom != s.zoom {
-        s.zoom = target_zoom
+    let target_zoom = core.zoom_for_radius_f(s.center.lat, s.radius_m.to_f64(), std.f64.max(240.0, min_dim))
+    if std.f64.abs(target_zoom - s.zoom_f) > 0.01 {
+        s.zoom_f = target_zoom
         s.map_dirty = true
         s.pending_io = .FetchTiles
     }
@@ -388,6 +403,7 @@ pub fn StudioState.update_viewport_size(mut s: StudioState, win_w: f32, win_h: f
 pub fn StudioState.apply_built_model(
     mut s: StudioState,
     name: str,
+    move hf: Option<core.Heightfield>,
     move mesh: core.Mesh,
     move report: core.DfmReport,
     move plan: Option<core.LayerSwapPlan>,
@@ -401,6 +417,7 @@ pub fn StudioState.apply_built_model(
         std.num.max<u16>(core.mm_to_layers(mesh.bounds().size_z().to_f64(), lh), 1u16)
     }
     s.slice_layer = s.total_layers
+    s.last_hf = move hf
     s.mesh = move mesh
     s.report = .Some(move report)
     s.swap_plan = move plan
@@ -411,7 +428,7 @@ pub fn StudioState.apply_built_model(
     s.view3d_dirty = true
     let slug = slugify_filename(name)
     let sz_i = std.f32.round(s.size_mm).to_u64()
-    s.export_field.set("${slug}_${sz_i}mm.stl")
+    s.export_field.set("${slug}_${sz_i}mm.3mf")
     s.export_msg = ""
 }
 
@@ -424,7 +441,7 @@ pub fn StudioState.build_from_map(mut s: StudioState, map: core.OsmMap, label: s
     let report = core.verify_mesh(mesh, cfg.profile)
     let passed = report.passed
     let tris = report.tri_count
-    s.apply_built_model(label, move mesh, move report, .Some(move plan), move warnings)
+    s.apply_built_model(label, .Some(move hf), move mesh, move report, .Some(move plan), move warnings)
     s.status_is_err = !passed
     s.status_msg = if passed {
         "Built $label ($tris tris) - DFM PASS, ready to print!"
@@ -479,11 +496,11 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
         let mw = std.f32.round(s.vp_w).to_u64()
         let mh = std.f32.round(s.vp_h).to_u64()
         let ov = build_map_overlay(s)
-        let fb = render.render_map_viewport_ex(
+        let fb = render.render_map_viewport_f(
             mw,
             mh,
             s.center,
-            s.zoom,
+            s.zoom_f,
             s.radius_m.to_f64(),
             s.bearing_deg.to_f64(),
             shape_from_idx(s.shape_idx),
@@ -614,6 +631,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .BuildLiveMap => { s.pending_io = .BuildLive }
         .BuildDemoMap => { s.pending_io = .BuildDemo }
         .ExportStl => { s.pending_io = .ExportStl }
+        .Export3mf => { s.pending_io = .Export3mf }
         .TitleEdit(ch) => { let _ = s.title_field.apply_change(ch) }
         .ExportEdit(ch) => { let _ = s.export_field.apply_change(ch) }
         .ApplyPreset(idx) => {
@@ -621,7 +639,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 let p = s.presets[idx]
                 s.center = core.GeoCoord.new(p.lat, p.lon)
                 s.radius_m = p.radius_m.to_f32()
-                s.zoom = p.zoom
+                s.zoom_f = p.zoom.to_f64()
                 s.title_field.set(p.title)
                 s.show_suggestions = false
                 s.map_dirty = true
@@ -636,22 +654,28 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             }
         }
         .ZoomIn => {
-            if s.zoom < 18u32 {
-                s.zoom = s.zoom + 1u32
+            let next_z = std.f64.clamp(s.zoom_f + 0.4, 6.0, 18.0)
+            let dz = next_z - s.zoom_f
+            if std.f64.abs(dz) > 1e-5 {
+                let prev_t = std.f64.floor(s.zoom_f)
+                s.zoom_f = next_z
                 if !s.lock_area {
-                    s.radius_m = std.f32.clamp(s.radius_m * 0.5, 100.0, 25000.0)
+                    s.radius_m = std.f32.clamp((s.radius_m.to_f64() * std.f64.pow(2.0, -dz)).to_f32(), 100.0, 25000.0)
                 }
-                s.pending_io = .FetchTiles
+                if std.f64.floor(next_z) != prev_t { s.pending_io = .FetchTiles }
             }
             s.map_dirty = true
         }
         .ZoomOut => {
-            if s.zoom > 6u32 {
-                s.zoom = s.zoom - 1u32
+            let next_z = std.f64.clamp(s.zoom_f - 0.4, 6.0, 18.0)
+            let dz = next_z - s.zoom_f
+            if std.f64.abs(dz) > 1e-5 {
+                let prev_t = std.f64.floor(s.zoom_f)
+                s.zoom_f = next_z
                 if !s.lock_area {
-                    s.radius_m = std.f32.clamp(s.radius_m * 2.0, 100.0, 25000.0)
+                    s.radius_m = std.f32.clamp((s.radius_m.to_f64() * std.f64.pow(2.0, -dz)).to_f32(), 100.0, 25000.0)
                 }
-                s.pending_io = .FetchTiles
+                if std.f64.floor(next_z) != prev_t { s.pending_io = .FetchTiles }
             }
             s.map_dirty = true
         }
@@ -700,8 +724,8 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 // Inverse-rotate screen pan delta into Web Mercator world pixels.
                 let dwx = -dx * cs + dy * sn
                 let dwy = -dx * sn - dy * cs
-                let (wx, wy) = core.latlon_to_world_px(s.center, s.zoom)
-                s.center = core.world_px_to_latlon(wx + dwx, wy + dwy, s.zoom)
+                let (wx, wy) = core.latlon_to_world_px_f(s.center, s.zoom_f)
+                s.center = core.world_px_to_latlon_f(wx + dwx, wy + dwy, s.zoom_f)
                 s.map_dirty = true
             }
         }
@@ -716,9 +740,9 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .MapMaskClick { x, y } => {
             let mw = std.f32.round(s.vp_w).to_u64()
             let mh = std.f32.round(s.vp_h).to_u64()
-            let coord = render.screen_px_to_latlon_rotated(x.to_f64(), y.to_f64(), mw, mh, s.center, s.zoom, s.bearing_deg.to_f64())
+            let coord = render.screen_px_to_latlon_f(x.to_f64(), y.to_f64(), mw, mh, s.center, s.zoom_f, s.bearing_deg.to_f64())
             if s.draft_mask_pts.len() >= 3u64 {
-                let (fx, fy) = render.latlon_to_screen_px_rotated(s.draft_mask_pts[0], mw, mh, s.center, s.zoom, s.bearing_deg.to_f64())
+                let (fx, fy) = render.latlon_to_screen_px_f(s.draft_mask_pts[0], mw, mh, s.center, s.zoom_f, s.bearing_deg.to_f64())
                 let dist = std.f32.sqrt((x - fx) * (x - fx) + (y - fy) * (y - fy))
                 if dist <= 14.0 {
                     let ring = s.draft_mask_pts.clone()
@@ -798,26 +822,18 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.pending_io = .FetchTiles
         }
         .MapWheel { dy, precise } => {
-            let threshold: f32 = if precise { 22.0 } else { 1.0 }
-            s.map_wheel_accum = s.map_wheel_accum + dy
-            if s.map_wheel_accum <= -threshold {
-                s.map_wheel_accum = 0.0
-                if s.zoom < 18u32 {
-                    s.zoom = s.zoom + 1u32
-                    if !s.lock_area {
-                        s.radius_m = std.f32.clamp(s.radius_m * 0.5, 100.0, 25000.0)
-                    }
-                    s.map_dirty = true
-                    s.pending_io = .FetchTiles
+            let raw_dz = if precise { -dy.to_f64() * 0.006 } else { -dy.to_f64() * 0.16 }
+            let dz = std.f64.clamp(raw_dz, -0.35, 0.35)
+            let next_z = std.f64.clamp(s.zoom_f + dz, 6.0, 18.0)
+            let actual_dz = next_z - s.zoom_f
+            if std.f64.abs(actual_dz) > 1e-5 {
+                let prev_tile = std.f64.floor(s.zoom_f)
+                s.zoom_f = next_z
+                if !s.lock_area {
+                    s.radius_m = std.f32.clamp((s.radius_m.to_f64() * std.f64.pow(2.0, -actual_dz)).to_f32(), 100.0, 25000.0)
                 }
-            } else if s.map_wheel_accum >= threshold {
-                s.map_wheel_accum = 0.0
-                if s.zoom > 6u32 {
-                    s.zoom = s.zoom - 1u32
-                    if !s.lock_area {
-                        s.radius_m = std.f32.clamp(s.radius_m * 2.0, 100.0, 25000.0)
-                    }
-                    s.map_dirty = true
+                s.map_dirty = true
+                if std.f64.floor(next_z) != prev_tile {
                     s.pending_io = .FetchTiles
                 }
             }
@@ -842,6 +858,9 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .ToggleMinorRoads => { s.show_minor_roads = !s.show_minor_roads }
         .ToggleParks => { s.show_parks = !s.show_parks }
         .ToggleWater => { s.show_water = !s.show_water }
+        .ToggleTerrain => { s.use_terrain = !s.use_terrain }
+        .ToggleAms4Color => { s.ams_4color = !s.ams_4color }
+        .ToggleCoords => { s.show_coords = !s.show_coords }
         .ToggleFrame => { s.show_frame = !s.show_frame }
         .SetNozzle(i) => { s.nozzle_idx = i }
         .SetLayerHeight(i) => { s.layer_idx = i }
@@ -1006,7 +1025,7 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "go", "Search", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .SearchSubmit)
             ui.kit.button(mut v, "zout", "-", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ZoomOut)
             let z_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.muted) })
-            v.text("zval", "z${s.zoom}", z_st)
+            v.text("zval", "z${core.fmt_fixed(s.zoom_f, 1u64)}", z_st)
             ui.kit.button(mut v, "zin", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ZoomIn)
             ui.kit.button(mut v, "fit", "Fit", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .FitZoom)
             ui.kit.button(mut v, "lck", if s.lock_area { "Locked" } else { "Lock" }, ui.kit.ButtonStyle { kind: if s.lock_area { .Primary } else { .Ghost }, size: .Sm }, .Dark, .ToggleLockArea)
@@ -1072,7 +1091,7 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
         })
 
-        let exceeds = render.crop_exceeds_view(std.f32.round(s.vp_w).to_u64(), std.f32.round(s.vp_h).to_u64(), s.center.lat, s.zoom, s.radius_m.to_f64())
+        let exceeds = render.crop_exceeds_view_f(std.f32.round(s.vp_w).to_u64(), std.f32.round(s.vp_h).to_u64(), s.center.lat, s.zoom_f, s.radius_m.to_f64())
         let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if exceeds { ui.Color.from_rgb(0xfbbf24u32, 1.0) } else { t.muted }) })
         v.row("map_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
             let hint_txt = if exceeds {
@@ -1224,7 +1243,13 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "lw", "Water", ui.kit.ButtonStyle { kind: if s.show_water { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleWater)
         })
 
-        let themes: [str; 4] = ["Carto", "Nordic", "Topo", "Mono"]
+        v.row("x1c_t", ui.Box { h: .Hug, gap: 3.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "tr", if s.use_terrain { "Hills: ON" } else { "Hills" }, ui.kit.ButtonStyle { kind: if s.use_terrain { .Primary } else { .Ghost }, size: .Sm }, .Dark, .ToggleTerrain)
+            ui.kit.button(mut v, "am", if s.ams_4color { "4-AMS" } else { "5-Band" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ToggleAms4Color)
+            ui.kit.button(mut v, "co", if s.show_coords { "Coords" } else { "No Coords" }, ui.kit.ButtonStyle { kind: if s.show_coords { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleCoords)
+        })
+
+        let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
         ui.kit.segments(mut v, "theme", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
 
         studio_text_field(mut v, "title", "Embossed Title (Rect/Round)", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
@@ -1345,9 +1370,9 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
 
     // Instant Filament Palette & Swap Schedule Card.
     if s.swap_plan is .Some(plan) {
-        compact_card(mut v, "swap_card", "Filament Palette & Swaps", "Live preview", false, |mut v| {
-            let themes: [str; 4] = ["Carto", "Nordic", "Topo", "Mono"]
-            ui.kit.segments(mut v, "theme2", themes, s.theme_idx, 318.0, .Dark, |i| .SetTheme(i))
+        compact_card(mut v, "swap_card", "Filament Palette & Swaps", "Bambu AMS / Pause", false, |mut v| {
+            let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
+            ui.kit.segments(mut v, "theme2", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
             for i in 0u64..plan.bands.len() {
                 let b = plan.bands[i]
                 let sw_c = ui.Color.srgb(b.rgb.r, b.rgb.g, b.rgb.b, 1.0)
@@ -1364,9 +1389,12 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
 }
 
 priv fn draw_preview_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
-    compact_card(mut v, "exp_card", "Export STL", "+ swap guide (.txt)", false, |mut v| {
-        studio_text_field(mut v, "out_path", "Output filename.stl", s.export_field.clone(), .Export, move .ExportStl, |move c| .ExportEdit(move c))
-        ui.kit.button(mut v, "save", "Export Binary STL", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, .ExportStl)
+    compact_card(mut v, "exp_card", "Export for Bambu / Slicer", "Multi-color .3MF or .STL", false, |mut v| {
+        studio_text_field(mut v, "out_path", "Output filename (.3mf / .stl)", s.export_field.clone(), .Export, move .Export3mf, |move c| .ExportEdit(move c))
+        v.row("exp_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "save3mf", "Export .3MF (AMS)", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, .Export3mf)
+            ui.kit.button(mut v, "save", "STL", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .ExportStl)
+        })
         if s.export_msg.len() > 0u64 {
             ui.kit.callout(mut v, "exp_msg", if s.export_msg.starts_with("Saved") { .Ok } else { .Warn }, "", s.export_msg, .Dark)
         }
@@ -1437,16 +1465,56 @@ pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
     })
 }
 
+priv fn swap_ext(path: str, new_ext: str) -> str {
+    if path.ends_with(".stl") || path.ends_with(".3mf") {
+        "${path[0..path.len() - 4u64]}$new_ext"
+    } else {
+        "$path$new_ext"
+    }
+}
+
+priv fn export_3mf_sync(mut s: StudioState) needs { std.sys.Fs } {
+    if !s.has_model {
+        s.export_msg = "Build a 3D map first."
+        return
+    }
+    let raw = s.export_field.value.trim()
+    if raw.len() == 0u64 {
+        s.export_msg = "Enter an output .3mf filename."
+        return
+    }
+    let out_path = swap_ext(raw, ".3mf")
+    let bytes: Vec<u8> = []
+    if s.last_hf is .Some(hf_ref) {
+        if s.swap_plan is .Some(plan_ref) {
+            bytes = core.encode_3mf_multicolor(hf_ref, plan_ref, s.model_name)
+        } else {
+            s.export_msg = "Build a map (not an imported STL) to export multi-color .3MF."
+            return
+        }
+    } else {
+        s.export_msg = "Build a map (not an imported STL) to export multi-color .3MF."
+        return
+    }
+    let kb = bytes.len() / 1024u64
+    std.sys.Fs.write(out_path, bytes) catch { e => {
+        s.export_msg = "Save failed: $e"
+        return
+    } }
+    s.export_msg = "Saved $out_path ($kb KB) ready for Bambu Studio AMS."
+}
+
 priv fn export_stl_sync(mut s: StudioState) needs { std.sys.Fs } {
     if !s.has_model {
         s.export_msg = "Build a 3D map first."
         return
     }
-    let out_path = s.export_field.value.trim()
-    if out_path.len() == 0u64 {
+    let raw = s.export_field.value.trim()
+    if raw.len() == 0u64 {
         s.export_msg = "Enter an output .stl filename."
         return
     }
+    let out_path = swap_ext(raw, ".stl")
     let bytes = core.encode_binary_stl(s.mesh, "MapTo3D Studio ${s.model_name}")
     let kb = bytes.len() / 1024u64
     std.sys.Fs.write(out_path, bytes) catch { e => {
@@ -1454,11 +1522,7 @@ priv fn export_stl_sync(mut s: StudioState) needs { std.sys.Fs } {
         return
     } }
     if s.swap_plan is .Some(plan) {
-        let guide_path = if out_path.ends_with(".stl") {
-            "${out_path[0..out_path.len() - 4u64]}_swaps.txt"
-        } else {
-            "${out_path}_swaps.txt"
-        }
+        let guide_path = "${out_path[0..out_path.len() - 4u64]}_swaps.txt"
         let saved_guide = try {
             std.sys.Fs.write(guide_path, std.bytes.of_str(plan.format_guide()))?
             true
@@ -1510,15 +1574,15 @@ priv fn run_job_worker(
                         mapdata.fetch_osm_map(cfg.center, cfg.radius_m, mapdata.FetchOpts.default())?
                     } catch {
                         mapdata.MapIoError.Network { msg } => {
-                            let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map network error: ${err_msg_map(msg)}" })
+                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map network error: ${err_msg_map(msg)}" })
                             continue
                         }
                         mapdata.MapIoError.RateLimited { msg } => {
-                            let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Overpass busy: ${err_msg_map(msg)}" })
+                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Overpass busy: ${err_msg_map(msg)}" })
                             continue
                         }
                         _ => {
-                            let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map fetch failed. Try a smaller radius or Build Offline Demo." })
+                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map fetch failed. Try a smaller radius or Build Offline Demo." })
                             continue
                         }
                     }
@@ -1528,14 +1592,29 @@ priv fn run_job_worker(
                 }
                 let .Some(osm_map) = move map_opt else { continue }
                 if osm_map.is_empty() {
-                    let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "No buildings or roads found here. Try zooming out or another city." })
+                    let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "No buildings or roads found here. Try zooming out or another city." })
                     continue
                 }
-                let (hf, plan, warnings) = core.build_heightfield(osm_map, cfg)
+                let extra_warn = ""
+                let terrain_opt: Option<core.TerrainGrid> = if cfg.use_terrain && !use_demo {
+                    try {
+                        .Some(mapdata.fetch_terrain_grid(cfg.center, cfg.radius_m, mapdata.FetchOpts.default())?)
+                    } catch {
+                        _ => {
+                            extra_warn = "Elevation tiles unavailable; built flat terrain instead."
+                            .None
+                        }
+                    }
+                } else {
+                    .None
+                }
+                let tv: Option<view core.TerrainGrid> = if terrain_opt is .Some(t) { .Some(t) } else { .None }
+                let (hf, plan, warnings) = core.build_heightfield_with_terrain(osm_map, tv, cfg)
+                if extra_warn.len() > 0u64 { warnings.push(extra_warn) }
                 let _ = core.sanitize_heightfield(mut hf, cfg.profile)
                 let mesh = core.mesh_heightfield(hf)
                 let report = core.verify_mesh(mesh, cfg.profile)
-                let _ = tx.try_send(.BuildDone { seq, label, mesh: move mesh, report: move report, plan: move plan, warnings: move warnings, osm_map: move osm_map, osm_key, from_cache, err: "" })
+                let _ = tx.try_send(.BuildDone { seq, label, hf: .Some(move hf), mesh: move mesh, report: move report, plan: move plan, warnings: move warnings, osm_map: move osm_map, osm_key, from_cache, err: "" })
             }
         }
     }
@@ -1565,7 +1644,7 @@ priv fn run_tile_worker(
 priv fn queue_visible_tiles(mut state: StudioState, tile_tx: std.sync.Sink<TileReq>, refresh: bool) {
     let mw = std.f32.round(state.vp_w).to_u64()
     let mh = std.f32.round(state.vp_h).to_u64()
-    let coords = render.visible_tile_coords_rotated(mw, mh, state.center, state.zoom, state.bearing_deg.to_f64())
+    let coords = render.visible_tile_coords_f(mw, mh, state.center, state.zoom_f, state.bearing_deg.to_f64())
     let missing: Vec<(u32, u32, u32)> = []
     for c in coords {
         if refresh || !has_ram_tile(state.ram_tiles.view_of(), c.0, c.1, c.2) {
@@ -1594,7 +1673,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
 
     let mw = std.f32.round(state.vp_w).to_u64()
     let mh = std.f32.round(state.vp_h).to_u64()
-    let init_map_fb = render.render_map_viewport_rotated(mw, mh, state.center, state.zoom, state.radius_m.to_f64(), state.bearing_deg.to_f64(), shape_from_idx(state.shape_idx), [])
+    let init_map_fb = render.render_map_viewport_f(mw, mh, state.center, state.zoom_f, state.radius_m.to_f64(), state.bearing_deg.to_f64(), shape_from_idx(state.shape_idx), [], render.MapOverlay {})
     state.map_img = sh.upload_image(init_map_fb.rgba.view_of(), mw, mh)
     let init_v3_fb = render.Framebuffer.new(640u64, 480u64)
     init_v3_fb.clear(20u8, 24u8, 32u8, 255u8)
@@ -1736,6 +1815,10 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                     export_stl_sync(mut state)
                     need_repaint = true
                 }
+                .Export3mf => {
+                    export_3mf_sync(mut state)
+                    need_repaint = true
+                }
             }
 
             // Drain completed background jobs.
@@ -1769,7 +1852,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                     need_repaint = true
                                 }
                             }
-                            .BuildDone { seq, label, mesh, report, plan, warnings, osm_map, osm_key, from_cache, err } => {
+                            .BuildDone { seq, label, hf, mesh, report, plan, warnings, osm_map, osm_key, from_cache, err } => {
                                 if seq == state.build_seq {
                                     state.building = false
                                     if err.len() > 0u64 {
@@ -1782,7 +1865,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                             state.cached_osm = .Some(move osm_map)
                                             state.cached_osm_key = osm_key
                                         }
-                                        state.apply_built_model(label, move mesh, move report, .Some(move plan), move warnings)
+                                        state.apply_built_model(label, move hf, move mesh, move report, .Some(move plan), move warnings)
                                         state.status_is_err = !passed
                                         state.status_msg = if passed {
                                             "Built $label ($tris tris) - DFM PASS, ready to print!"

@@ -272,6 +272,15 @@ priv fn rasterize_segment(
 
 /// Builds a layer-quantized heightfield, its matching multi-color swap plan, and any DFM warnings.
 pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSwapPlan, Vec<str>) {
+    build_heightfield_with_terrain(map, .None, cfg)
+}
+
+/// Builds a layer-quantized heightfield with optional real DEM topographic elevation relief.
+pub fn build_heightfield_with_terrain(
+    map: OsmMap,
+    terrain: Option<view TerrainGrid>,
+    cfg: BuildConfig,
+) -> (Heightfield, LayerSwapPlan, Vec<str>) {
     let warnings: Vec<str> = []
     let lh = cfg.profile.layer_height_mm
     let req_cell_mm = effective_cell_mm(cfg.size_mm, cfg.cell_mm)
@@ -306,7 +315,14 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
 
     let is_rect_like = (cfg.shape is .Rect) || (cfg.shape is .Rounded)
     let want_title = !cutout_mode && cfg.title.trim().len() > 0 && is_rect_like && cfg.show_frame
-    let banner_h_mm = if want_title { std.f64.clamp(actual_size * 0.11, 8.5, 13.5) } else { 0.0 }
+    let want_coords = want_title && cfg.show_coords && actual_size >= 90.0
+    let banner_h_mm = if want_coords {
+        std.f64.clamp(actual_size * 0.145, 11.5, 17.5)
+    } else if want_title {
+        std.f64.clamp(actual_size * 0.11, 8.5, 13.5)
+    } else {
+        0.0
+    }
     if cfg.title.trim().len() > 0 && !want_title {
         if cutout_mode {
             warnings.push("Title label omitted in Cutout mode; switch to Base or Flat surround to emboss title.")
@@ -342,6 +358,37 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
                 } else {
                     hf.layers[idx] = frame_l
                     hf.kinds[idx] = FeatureKind.Frame.to_u8()
+                }
+            }
+        }
+    }
+
+    // Optional 45-degree 2-step chamfered outer frame bevel for gallery desk-object feel.
+    if !cutout_mode && cfg.show_frame && cfg.bevel_frame {
+        let bevel1_l = std.num.max<u16>(if frame_l > 2u16 { frame_l - 2u16 } else { land_l }, land_l)
+        let bevel2_l = std.num.max<u16>(if frame_l > 1u16 { frame_l - 1u16 } else { land_l }, land_l)
+        let dim_i = dim.to_i64()
+        for y in 0u64..dim {
+            let yi = y.to_i64()
+            let row = y * dim
+            for x in 0u64..dim {
+                let idx = row + x
+                if !mask_plaque[idx] || mask_inner[idx] || mask_banner[idx] { continue }
+                let xi = x.to_i64()
+                let is_edge = xi == 0 || yi == 0 || xi + 1 == dim_i || yi + 1 == dim_i
+                    || !mask_plaque[(yi - 1).to_u64() * dim + xi.to_u64()]
+                    || !mask_plaque[(yi + 1).to_u64() * dim + xi.to_u64()]
+                    || !mask_plaque[yi.to_u64() * dim + (xi - 1).to_u64()]
+                    || !mask_plaque[yi.to_u64() * dim + (xi + 1).to_u64()]
+                if is_edge {
+                    hf.layers[idx] = bevel1_l
+                } else if xi == 1 || yi == 1 || xi + 2 == dim_i || yi + 2 == dim_i
+                    || !mask_plaque[(yi - 2).to_u64() * dim + xi.to_u64()]
+                    || !mask_plaque[(yi + 2).to_u64() * dim + xi.to_u64()]
+                    || !mask_plaque[yi.to_u64() * dim + (xi - 2).to_u64()]
+                    || !mask_plaque[yi.to_u64() * dim + (xi + 2).to_u64()]
+                {
+                    hf.layers[idx] = bevel2_l
                 }
             }
         }
@@ -542,7 +589,7 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
             for hr in b.holes {
                 holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
             }
-            let raw_mm = b.height_m * scale_mm_per_m * 1.65 * bldg_scale
+            let raw_mm = b.height_m * scale_mm_per_m * 1.65 * std.f64.clamp(cfg.radius_m / 650.0, 1.0, 5.5) * bldg_scale
             let clamped_extra = std.f64.clamp(raw_mm, lh * rel.to_f64(), span_mm)
             let top_l = std.num.min<u16>(bldg_base_l + mm_to_layers(clamped_extra, lh), max_bldg_l)
             rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), top_l, .Building, true)
@@ -574,16 +621,77 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
         }
     }
 
-    // 5. Optional embossed title text inside the banner strip.
+    // 4b. Optional real topographic DEM terrain relief layered beneath non-water map cells.
+    if cfg.use_terrain {
+        if terrain is .Some(tg) {
+            let cx_mm = ox + map_w * 0.5
+            let cy_mm = oy + map_h * 0.5
+            let inv_scale = 1.0 / std.f64.max(1e-6, scale_mm_per_m)
+            let rad = cfg.bearing_deg * DEG_TO_RAD
+            let cs = std.f64.cos(rad)
+            let sn = std.f64.sin(rad)
+            let min_elev: f64 = 1e9
+            let max_elev: f64 = -1e9
+            let wk = FeatureKind.Water.to_u8()
+            for y in 0u64..dim {
+                let py = (y.to_f64() + 0.5) * cell_mm
+                let ry = (py - cy_mm) * inv_scale
+                let row = y * dim
+                for x in 0u64..dim {
+                    let idx = row + x
+                    if !mask_inner[idx] || hf.kinds[idx] == wk { continue }
+                    let px = (x.to_f64() + 0.5) * cell_mm
+                    let rx = (px - cx_mm) * inv_scale
+                    let east = rx * cs + ry * sn
+                    let north = -rx * sn + ry * cs
+                    let coord = unproject_m(cfg.center, east, north)
+                    if tg.sample_m(coord) is .Some(ev) {
+                        if ev < min_elev { min_elev = ev }
+                        if ev > max_elev { max_elev = ev }
+                    }
+                }
+            }
+            let elev_span = max_elev - min_elev
+            if elev_span > 2.0 && max_elev > min_elev {
+                let max_t_mm = std.f64.clamp(cfg.max_height_mm * 0.48, 3.0, 12.0)
+                let exag = std.f64.clamp(cfg.terrain_exaggeration, 0.5, 5.0)
+                let t_scale = std.f64.min(scale_mm_per_m * exag, max_t_mm / elev_span)
+                let t_cap = max_bldg_l + mm_to_layers(max_t_mm, lh)
+                for y in 0u64..dim {
+                    let py = (y.to_f64() + 0.5) * cell_mm
+                    let ry = (py - cy_mm) * inv_scale
+                    let row = y * dim
+                    for x in 0u64..dim {
+                        let idx = row + x
+                        if !mask_inner[idx] || hf.kinds[idx] == wk { continue }
+                        let px = (x.to_f64() + 0.5) * cell_mm
+                        let rx = (px - cx_mm) * inv_scale
+                        let east = rx * cs + ry * sn
+                        let north = -rx * sn + ry * cs
+                        let coord = unproject_m(cfg.center, east, north)
+                        if tg.sample_m(coord) is .Some(ev) {
+                            let extra_mm = std.f64.max(0.0, ev - min_elev) * t_scale
+                            let extra_l = mm_to_layers(extra_mm, lh)
+                            let next_l = hf.layers[idx] + extra_l
+                            hf.layers[idx] = std.num.min<u16>(next_l, t_cap)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Optional embossed title text (and coordinate subtitle) inside the banner strip.
     if want_title {
         let avail_w = std.f64.max(10.0, actual_size - frame_mm * 2.0 - 4.0)
-        let avail_h = std.f64.max(3.0, banner_h_mm - 2.6)
-        if layout_title(cfg.title, avail_w, avail_h, cfg.profile.min_feature_mm * 0.75) is .Some(layout) {
+        let title_area_h = if want_coords { banner_h_mm * 0.56 } else { banner_h_mm - 2.6 }
+        let title_y0 = if want_coords { frame_mm + banner_h_mm * 0.40 } else { frame_mm }
+        if layout_title(cfg.title, avail_w, title_area_h, cfg.profile.min_feature_mm * 0.75) is .Some(layout) {
             if layout.truncated {
                 warnings.push("Title was shortened to keep embossed strokes printable.")
             }
             let tx = (actual_size - layout.width_mm) * 0.5
-            let ty = frame_mm + (banner_h_mm - layout.height_mm) * 0.5
+            let ty = title_y0 + ((if want_coords { banner_h_mm * 0.58 } else { banner_h_mm }) - layout.height_mm) * 0.5
             let sr = std.f64.max(layout.stroke_mm * 0.5, cell_mm * 0.6)
             for seg in layout.segments {
                 rasterize_segment(
@@ -602,55 +710,116 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
         } else {
             warnings.push("Title could not fit at printable stroke size; omitted.")
         }
+        if want_coords {
+            let lat_hem = if cfg.center.lat >= 0.0 { "N" } else { "S" }
+            let lon_hem = if cfg.center.lon >= 0.0 { "E" } else { "W" }
+            let coords_s = "${fmt_fixed(std.f64.abs(cfg.center.lat), 3u64)} $lat_hem  ${fmt_fixed(std.f64.abs(cfg.center.lon), 3u64)} $lon_hem"
+            if layout_subtitle(coords_s, avail_w, banner_h_mm * 0.34, cfg.profile.min_feature_mm * 0.70) is .Some(sub) {
+                let sx = (actual_size - sub.width_mm) * 0.5
+                let sy = frame_mm + (banner_h_mm * 0.42 - sub.height_mm) * 0.5
+                let ssr = std.f64.max(sub.stroke_mm * 0.5, cell_mm * 0.55)
+                for seg in sub.segments {
+                    rasterize_segment(
+                        mut hf,
+                        mask_banner.view_of(),
+                        sx + seg.x0,
+                        sy + seg.y0,
+                        sx + seg.x1,
+                        sy + seg.y1,
+                        ssr,
+                        label_l,
+                        .Label,
+                        true,
+                    )
+                }
+            }
+        }
     }
 
     let _ = mask_plaque
 
-    // Build 5-band LayerSwapPlan aligned exactly to the quantized Z bands.
+    // Build 4-band (standard Bambu AMS) or 5-band LayerSwapPlan aligned to the quantized Z bands.
     let (c_water, c_land, c_park, _, c_bldg, c_frame) = cfg.theme.band_colors()
     let peak_l = std.num.max<u16>(hf.max_layer(), label_l)
-    let bands: Vec<SwapBand> = [
-        SwapBand {
-            name: "Water / Base"
-            start_layer: 1u16
-            end_layer: water_l
-            start_z_mm: 0.0
-            end_z_mm: water_l.to_f64() * lh
-            rgb: c_water
-        },
-        SwapBand {
-            name: "Land"
-            start_layer: water_l + 1u16
-            end_layer: land_l
-            start_z_mm: water_l.to_f64() * lh
-            end_z_mm: land_l.to_f64() * lh
-            rgb: c_land
-        },
-        SwapBand {
-            name: "Parks"
-            start_layer: land_l + 1u16
-            end_layer: park_l
-            start_z_mm: land_l.to_f64() * lh
-            end_z_mm: park_l.to_f64() * lh
-            rgb: c_park
-        },
-        SwapBand {
-            name: "Roads & Frame"
-            start_layer: park_l + 1u16
-            end_layer: frame_l
-            start_z_mm: park_l.to_f64() * lh
-            end_z_mm: frame_l.to_f64() * lh
-            rgb: c_frame
-        },
-        SwapBand {
-            name: "Buildings & Title"
-            start_layer: frame_l + 1u16
-            end_layer: peak_l
-            start_z_mm: frame_l.to_f64() * lh
-            end_z_mm: peak_l.to_f64() * lh
-            rgb: c_bldg
-        },
-    ]
+    let bands: Vec<SwapBand> = if cfg.ams_4color {
+        [
+            SwapBand {
+                name: "Water / Base"
+                start_layer: 1u16
+                end_layer: water_l
+                start_z_mm: 0.0
+                end_z_mm: water_l.to_f64() * lh
+                rgb: c_water
+            },
+            SwapBand {
+                name: "Land & Parks"
+                start_layer: water_l + 1u16
+                end_layer: park_l
+                start_z_mm: water_l.to_f64() * lh
+                end_z_mm: park_l.to_f64() * lh
+                rgb: c_land
+            },
+            SwapBand {
+                name: "Roads & Frame"
+                start_layer: park_l + 1u16
+                end_layer: frame_l
+                start_z_mm: park_l.to_f64() * lh
+                end_z_mm: frame_l.to_f64() * lh
+                rgb: c_frame
+            },
+            SwapBand {
+                name: "Buildings & Title"
+                start_layer: frame_l + 1u16
+                end_layer: peak_l
+                start_z_mm: frame_l.to_f64() * lh
+                end_z_mm: peak_l.to_f64() * lh
+                rgb: c_bldg
+            },
+        ]
+    } else {
+        [
+            SwapBand {
+                name: "Water / Base"
+                start_layer: 1u16
+                end_layer: water_l
+                start_z_mm: 0.0
+                end_z_mm: water_l.to_f64() * lh
+                rgb: c_water
+            },
+            SwapBand {
+                name: "Land"
+                start_layer: water_l + 1u16
+                end_layer: land_l
+                start_z_mm: water_l.to_f64() * lh
+                end_z_mm: land_l.to_f64() * lh
+                rgb: c_land
+            },
+            SwapBand {
+                name: "Parks"
+                start_layer: land_l + 1u16
+                end_layer: park_l
+                start_z_mm: land_l.to_f64() * lh
+                end_z_mm: park_l.to_f64() * lh
+                rgb: c_park
+            },
+            SwapBand {
+                name: "Roads & Frame"
+                start_layer: park_l + 1u16
+                end_layer: frame_l
+                start_z_mm: park_l.to_f64() * lh
+                end_z_mm: frame_l.to_f64() * lh
+                rgb: c_frame
+            },
+            SwapBand {
+                name: "Buildings & Title"
+                start_layer: frame_l + 1u16
+                end_layer: peak_l
+                start_z_mm: frame_l.to_f64() * lh
+                end_z_mm: peak_l.to_f64() * lh
+                rgb: c_bldg
+            },
+        ]
+    }
     let plan = LayerSwapPlan {
         layer_height_mm: lh
         total_layers: peak_l

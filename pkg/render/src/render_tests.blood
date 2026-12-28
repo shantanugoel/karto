@@ -161,6 +161,22 @@ test "rotated screen-latlon round trip and map mask overlay render cleanly" {
     assert huge.width == 240u64
 }
 
+test "fractional zoom round trip and bilinear tile render" {
+    let center = core.GeoCoord.new(37.7749, -122.4194)
+    let c = screen_px_to_latlon_f(142.0, 96.0, 240u64, 180u64, center, 14.35, 29.0)
+    let (sx, sy) = latlon_to_screen_px_f(c, 240u64, 180u64, center, 14.35, 29.0)
+    assert std.f32.abs(sx - 142.0) < 0.5
+    assert std.f32.abs(sy - 96.0) < 0.5
+
+    let (wx, wy) = core.latlon_to_world_px(center, 14u32)
+    let tx = std.f64.floor(wx / 256.0).to_u32()
+    let ty = std.f64.floor(wy / 256.0).to_u32()
+    let rgba = Vec.filled<u8>(256u64 * 256u64 * 4u64, 175u8)
+    let tile = CachedMapTile { z: 14u32, x: tx, y: ty, w: 256u32, h: 256u32, rgba: move rgba }
+    let fb = render_map_viewport_f(240u64, 180u64, center, 14.35, 800.0, 0.0, .Rounded, [move tile], MapOverlay {})
+    assert count_non_bg(fb, 24u8, 30u8, 40u8) > 1000u64
+}
+
 test "antialias pass runs cleanly on 3D mesh" {
     let center = core.GeoCoord.new(35.6595, 139.7005)
     let map = core.sample_demo_map(center)

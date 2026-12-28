@@ -50,3 +50,97 @@ pub fn fetch_osm_tile(tile: TileCoord, opts: FetchOpts) -> DecodedTile needs { M
     }
     DecodedTile { w: img.w, h: img.h, rgba: move img.pixels }
 }
+
+/// Fetches a Mapzen Terrarium elevation PNG tile from AWS Open Data (with disk caching).
+pub fn fetch_dem_tile(tile: TileCoord, opts: FetchOpts) -> DecodedTile needs { MapHttp, MapCache } fails { MapIoError } {
+    let key = "dem/${tile.z}_${tile.x}_${tile.y}.png"
+    let raw_bytes: Vec<u8> = []
+    let hit = false
+    if opts.use_cache && !opts.refresh {
+        if MapCache.read(key, TILE_TTL_S, opts.offline) is .Some(cached) {
+            raw_bytes = move cached
+            hit = true
+        }
+    }
+    if !hit {
+        if opts.offline {
+            fail MapIoError.OfflineMiss { msg: "DEM tile ${tile.z}/${tile.x}/${tile.y} not cached" }
+        }
+        let url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${tile.z}/${tile.x}/${tile.y}.png"
+        let resp = MapHttp.get_bytes(url, DEFAULT_USER_AGENT, std.num.min<u64>(opts.timeout_s, 15u64))?
+        if resp.status == 429u64 {
+            fail MapIoError.RateLimited { msg: "DEM server rate limited (429)" }
+        }
+        if resp.status < 200u64 || resp.status >= 300u64 {
+            fail MapIoError.HttpStatus { status: resp.status, msg: "DEM HTTP ${resp.status}" }
+        }
+        if opts.use_cache {
+            MapCache.write(key, resp.body.view_of())
+        }
+        raw_bytes = move resp.body
+    }
+    let img = image.decode(raw_bytes.view_of(), image.Caps {}) catch { e =>
+        fail MapIoError.DecodeError { msg: "DEM PNG decode failed: $e" }
+    }
+    DecodedTile { w: img.w, h: img.h, rgba: move img.pixels }
+}
+
+/// Fetches and stitches Terrarium DEM tiles covering `center` and `radius_m` into a `TerrainGrid`.
+pub fn fetch_terrain_grid(center: core.GeoCoord, radius_m: f64, opts: FetchOpts) -> core.TerrainGrid needs { MapHttp, MapCache } fails { MapIoError } {
+    let z: u32 = if radius_m > 6000.0 { 11u32 } else if radius_m > 2000.0 { 12u32 } else { 13u32 }
+    let bbox = core.bbox_for_radius(center, radius_m, 1.35)
+    let (wx0, wy0) = core.latlon_to_world_px(core.GeoCoord.new(bbox.north, bbox.west), z)
+    let (wx1, wy1) = core.latlon_to_world_px(core.GeoCoord.new(bbox.south, bbox.east), z)
+    let max_t = std.f64.pow(2.0, z.to_f64()).to_i64()
+    let tx0 = std.num.clamp<i64>(std.f64.floor(wx0 / 256.0).to_i64(), 0, max_t - 1)
+    let ty0 = std.num.clamp<i64>(std.f64.floor(wy0 / 256.0).to_i64(), 0, max_t - 1)
+    let tx1 = std.num.clamp<i64>(std.f64.floor(wx1 / 256.0).to_i64(), tx0, std.num.min<i64>(max_t - 1, tx0 + 3))
+    let ty1 = std.num.clamp<i64>(std.f64.floor(wy1 / 256.0).to_i64(), ty0, std.num.min<i64>(max_t - 1, ty0 + 3))
+    let cols = (tx1 - tx0 + 1).to_u64()
+    let rows = (ty1 - ty0 + 1).to_u64()
+    let w_px = cols * 256u64
+    let h_px = rows * 256u64
+    let elev = Vec.filled<f32>(w_px * h_px, 0.0)
+    let loaded: u64 = 0u64
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let dt = try {
+                fetch_dem_tile(TileCoord { z, x: tx.to_u32(), y: ty.to_u32() }, opts)?
+            } catch {
+                _ => continue
+            }
+            let ox = (tx - tx0).to_u64() * 256u64
+            let oy = (ty - ty0).to_u64() * 256u64
+            let tw = dt.w.to_u64()
+            let th = dt.h.to_u64()
+            let max_y = std.num.min<u64>(th, 256u64)
+            let max_x = std.num.min<u64>(tw, 256u64)
+            for py in 0u64..max_y {
+                let d_row = (oy + py) * w_px + ox
+                let s_row = py * tw
+                for px in 0u64..max_x {
+                    let sp = (s_row + px) * 4u64
+                    if sp + 2u64 < dt.rgba.len() {
+                        let r = dt.rgba[sp].to_f64()
+                        let g = dt.rgba[sp + 1u64].to_f64()
+                        let b = dt.rgba[sp + 2u64].to_f64()
+                        let m = (r * 256.0 + g + b / 256.0) - 32768.0
+                        elev[d_row + px] = m.to_f32()
+                    }
+                }
+            }
+            loaded = loaded + 1u64
+        }
+    }
+    if loaded == 0u64 {
+        fail MapIoError.Network { msg: "could not fetch any DEM elevation tiles" }
+    }
+    core.TerrainGrid {
+        zoom: z
+        min_tx: tx0.to_u32()
+        min_ty: ty0.to_u32()
+        width_px: w_px
+        height_px: h_px
+        elev_m: move elev
+    }
+}

@@ -77,6 +77,23 @@ test "overpass query adapts across neighborhood, district, and city tiers" {
     assert quantize_cache_key(bb, 2500.0) != quantize_cache_key(bb, 10000.0)
 }
 
+test "dem tile fetch fails gracefully offline when missing from cache" {
+    let http = StubHttpState.new()
+    defer http.close()
+    let cache = MemCacheState.new()
+    defer cache.close()
+    provide { MapHttp.Stub(http), MapCache.Mem(cache) } {
+        let missed = try {
+            let _ = fetch_dem_tile(TileCoord { z: 12u32, x: 654u32, y: 1583u32 }, FetchOpts { offline: true, ..FetchOpts.default() })?
+            false
+        } catch {
+            MapIoError.OfflineMiss { .. } => true
+            _ => false
+        }
+        assert missed
+    }
+}
+
 test "url_encode escapes spaces and special characters" {
     let enc = url_encode("San Francisco, CA")
     assert enc == "San%20Francisco%2C%20CA"

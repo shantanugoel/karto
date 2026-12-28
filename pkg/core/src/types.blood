@@ -124,6 +124,8 @@ pub fn Rgb.new(r: u8, g: u8, b: u8) -> Rgb {
 /// Filament color palettes aligned with Z elevation bands.
 @derive(Copy, Eq, Show)
 pub enum ColorTheme {
+    Architect
+    Terracotta
     ClassicCarto
     NordicMinimal
     Topographic
@@ -132,6 +134,8 @@ pub enum ColorTheme {
 
 pub fn ColorTheme.label(t: ColorTheme) -> str {
     match t {
+        .Architect => "Arch"
+        .Terracotta => "Terra"
         .ClassicCarto => "Carto"
         .NordicMinimal => "Nordic"
         .Topographic => "Topo"
@@ -141,7 +145,11 @@ pub fn ColorTheme.label(t: ColorTheme) -> str {
 
 pub fn ColorTheme.from_name(name: str) -> Option<ColorTheme> {
     let low = name.trim()
-    if low == "carto" || low == "classic" || low == "ClassicCarto" {
+    if low == "arch" || low == "architect" || low == "Architect" || low == "Arch" {
+        .Some(.Architect)
+    } else if low == "terra" || low == "terracotta" || low == "Terracotta" || low == "Terra" {
+        .Some(.Terracotta)
+    } else if low == "carto" || low == "classic" || low == "ClassicCarto" {
         .Some(.ClassicCarto)
     } else if low == "nordic" || low == "minimal" || low == "NordicMinimal" {
         .Some(.NordicMinimal)
@@ -157,6 +165,22 @@ pub fn ColorTheme.from_name(name: str) -> Option<ColorTheme> {
 /// Palette colors for (water, land, park, road, building, frame/label).
 pub fn ColorTheme.band_colors(t: ColorTheme) -> (Rgb, Rgb, Rgb, Rgb, Rgb, Rgb) {
     match t {
+        .Architect => (
+            Rgb.new(28u8, 78u8, 122u8),
+            Rgb.new(226u8, 224u8, 218u8),
+            Rgb.new(112u8, 146u8, 116u8),
+            Rgb.new(40u8, 44u8, 52u8),
+            Rgb.new(246u8, 245u8, 242u8),
+            Rgb.new(40u8, 44u8, 52u8),
+        )
+        .Terracotta => (
+            Rgb.new(42u8, 62u8, 82u8),
+            Rgb.new(240u8, 230u8, 212u8),
+            Rgb.new(126u8, 144u8, 102u8),
+            Rgb.new(58u8, 48u8, 44u8),
+            Rgb.new(198u8, 96u8, 62u8),
+            Rgb.new(58u8, 48u8, 44u8),
+        )
         .ClassicCarto => (
             Rgb.new(36u8, 84u8, 128u8),
             Rgb.new(238u8, 232u8, 218u8),
@@ -198,7 +222,7 @@ pub struct PrinterProfile {
     pub nozzle_mm: f64 = 0.4
     pub layer_height_mm: f64 = 0.2
     pub min_feature_mm: f64 = 0.8
-    pub min_base_mm: f64 = 1.2
+    pub min_base_mm: f64 = 2.0
     pub min_relief_layers: u16 = 2u16
     pub bed_max_mm: f64 = 256.0
     pub max_aspect_ratio: f64 = 6.0
@@ -212,7 +236,7 @@ pub fn PrinterProfile.for_nozzle(nozzle_mm: f64, layer_height_mm: f64) -> Printe
     let nz = if std.f64.is_finite(nozzle_mm) && nozzle_mm >= 0.15 { nozzle_mm } else { 0.4 }
     let lh = if std.f64.is_finite(layer_height_mm) && layer_height_mm >= 0.05 { layer_height_mm } else { 0.2 }
     let min_feat = std.f64.max(nz * 2.0, 0.5)
-    let min_base = std.f64.max(lh * 6.0, 1.0)
+    let min_base = std.f64.max(lh * 10.0, 2.0)
     PrinterProfile {
         nozzle_mm: nz
         layer_height_mm: lh
@@ -313,6 +337,42 @@ pub struct AreaMask {
     pub outer_mode: OuterMode = .RecessedBase
 }
 
+/// Stitched Web Mercator elevation grid in meters (from Mapzen Terrarium DEM tiles).
+@derive(Eq, Show)
+pub struct TerrainGrid {
+    pub zoom: u32
+    pub min_tx: u32
+    pub min_ty: u32
+    pub width_px: u64
+    pub height_px: u64
+    pub elev_m: Vec<f32>
+}
+
+pub fn TerrainGrid.sample_m(t: TerrainGrid, coord: GeoCoord) -> Option<f64> {
+    if t.width_px < 2u64 || t.height_px < 2u64 || t.elev_m.len() < t.width_px * t.height_px {
+        return .None
+    }
+    let (wx, wy) = latlon_to_world_px(coord, t.zoom)
+    let lx = wx - (t.min_tx.to_f64() * 256.0) - 0.5
+    let ly = wy - (t.min_ty.to_f64() * 256.0) - 0.5
+    if lx < 0.0 || ly < 0.0 || lx >= (t.width_px - 1u64).to_f64() || ly >= (t.height_px - 1u64).to_f64() {
+        return .None
+    }
+    let x0 = std.f64.floor(lx).to_u64()
+    let y0 = std.f64.floor(ly).to_u64()
+    let fx = lx - x0.to_f64()
+    let fy = ly - y0.to_f64()
+    let row0 = y0 * t.width_px
+    let row1 = (y0 + 1u64) * t.width_px
+    let e00 = t.elev_m[row0 + x0].to_f64()
+    let e10 = t.elev_m[row0 + x0 + 1u64].to_f64()
+    let e01 = t.elev_m[row1 + x0].to_f64()
+    let e11 = t.elev_m[row1 + x0 + 1u64].to_f64()
+    let top = e00 * (1.0 - fx) + e10 * fx
+    let bot = e01 * (1.0 - fx) + e11 * fx
+    .Some(top * (1.0 - fy) + bot * fy)
+}
+
 /// Full configuration for building a printable map plaque.
 @derive(Eq, Show)
 pub struct BuildConfig {
@@ -324,6 +384,7 @@ pub struct BuildConfig {
     pub frame_width_mm: f64 = 3.2
     pub frame_extra_mm: f64 = 0.8
     pub show_frame: bool = true
+    pub bevel_frame: bool = true
     pub building_scale: f64 = 1.0
     pub max_height_mm: f64 = 14.0
     pub bearing_deg: f64 = 0.0
@@ -333,6 +394,10 @@ pub struct BuildConfig {
     pub show_minor_roads: bool = true
     pub show_parks: bool = true
     pub show_water: bool = true
+    pub ams_4color: bool = true
+    pub show_coords: bool = true
+    pub use_terrain: bool = false
+    pub terrain_exaggeration: f64 = 1.8
     pub mask: Option<AreaMask> = .None
     pub title: str = ""
     pub profile: PrinterProfile = PrinterProfile {}
@@ -388,13 +453,23 @@ pub struct LayerSwapPlan {
 /// Recolors every band in `plan` to match `theme` without rebuilding 3D geometry.
 pub fn LayerSwapPlan.recolor(mut plan: LayerSwapPlan, theme: ColorTheme) {
     let (c_water, c_land, c_park, _, c_bldg, c_frame) = theme.band_colors()
+    let four_band = plan.bands.len() <= 4u64
     for i in 0u64..plan.bands.len() {
-        let rgb = match i {
-            0u64 => c_water
-            1u64 => c_land
-            2u64 => c_park
-            3u64 => c_frame
-            _ => c_bldg
+        let rgb = if four_band {
+            match i {
+                0u64 => c_water
+                1u64 => c_land
+                2u64 => c_frame
+                _ => c_bldg
+            }
+        } else {
+            match i {
+                0u64 => c_water
+                1u64 => c_land
+                2u64 => c_park
+                3u64 => c_frame
+                _ => c_bldg
+            }
         }
         plan.bands[i].rgb = rgb
     }

@@ -396,3 +396,46 @@ pub fn layout_title(text: str, max_width_mm: f64, max_height_mm: f64, min_stroke
         truncated
     })
 }
+
+/// Lays out a compact uppercase subtitle (such as geographic coordinates) beneath the title.
+pub fn layout_subtitle(text: str, max_width_mm: f64, max_height_mm: f64, min_stroke_mm: f64) -> Option<TextLayout> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || max_width_mm < 10.0 || max_height_mm < 2.2 {
+        return .None
+    }
+    let stroke = std.f64.max(min_stroke_mm * 0.85, 0.50)
+    let chars: Vec<u8> = []
+    for i in 0..trimmed.len() {
+        let ch = upper_ascii(trimmed.byte(i))
+        if ch == 32u8 || glyph_strokes(ch).len() > 0 {
+            chars.push(ch)
+        }
+    }
+    if chars.len() == 0 { return .None }
+    let width_units = (chars.len().to_f64() - 1.0) * 7.2 + 5.0
+    let max_h_by_w = (max_width_mm / width_units) * 7.0
+    let cell_h = std.f64.min(std.f64.min(max_height_mm, 3.3), max_h_by_w)
+    if cell_h < 2.1 { return .None }
+    let unit = cell_h / 7.0
+    let total_w = width_units * unit
+    let segs: Vec<StrokeSeg> = []
+    for i in 0..chars.len() {
+        let ch = chars[i]
+        let ox = i.to_f64() * 7.2 * unit
+        for s in glyph_strokes(ch) {
+            segs.push(StrokeSeg {
+                x0: ox + s.x0 * unit
+                y0: s.y0 * unit
+                x1: ox + s.x1 * unit
+                y1: s.y1 * unit
+            })
+        }
+    }
+    .Some(TextLayout {
+        segments: move segs
+        width_mm: total_w
+        height_mm: cell_h
+        stroke_mm: stroke
+        truncated: false
+    })
+}
