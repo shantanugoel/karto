@@ -53,9 +53,9 @@ pub fn mm_to_layers(mm: f64, layer_height_mm: f64) -> u16 {
 /// Computes an effective cell size so the grid stays crisp and fast to mesh.
 pub fn effective_cell_mm(size_mm: f64, requested_cell_mm: f64) -> f64 {
     let req = if std.f64.is_finite(requested_cell_mm) && requested_cell_mm > 0.05 { requested_cell_mm } else { 0.26 }
-    let min_for_cap = size_mm / 660.0
+    let min_for_cap = size_mm / 760.0
     let max_for_detail = size_mm / 160.0
-    std.f64.clamp(req, std.f64.max(0.16, min_for_cap), std.f64.max(0.30, max_for_detail))
+    std.f64.clamp(req, std.f64.max(0.15, min_for_cap), std.f64.max(0.30, max_for_detail))
 }
 
 priv fn inside_plaque_shape(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueShape) -> bool {
@@ -274,9 +274,11 @@ priv fn rasterize_segment(
 pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSwapPlan, Vec<str>) {
     let warnings: Vec<str> = []
     let lh = cfg.profile.layer_height_mm
-    let cell_mm = effective_cell_mm(cfg.size_mm, cfg.cell_mm)
-    let dim = std.f64.max(32.0, std.f64.ceil(cfg.size_mm / cell_mm)).to_u64()
-    let actual_size = dim.to_f64() * cell_mm
+    let req_cell_mm = effective_cell_mm(cfg.size_mm, cfg.cell_mm)
+    let dim = std.f64.max(32.0, std.f64.ceil(cfg.size_mm / req_cell_mm)).to_u64()
+    // Match the requested outer size exactly so max-bed plaques (e.g. 220 mm) never overshoot bed_max_mm.
+    let cell_mm = cfg.size_mm / dim.to_f64()
+    let actual_size = cfg.size_mm
     let hf = Heightfield.new(dim, dim, cell_mm, lh)
 
     let rel = std.num.max<u16>(cfg.profile.min_relief_layers, 1u16)

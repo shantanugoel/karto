@@ -31,6 +31,7 @@ Direct extrusion of raw OpenStreetMap polygons produces self-intersections, sliv
    - Uses exact half-grid integer vertex keys `(2*x, 2*y, z)` so leaf center-fan vertices deduplicate without floating-point drift.
    - Top leaves match neighboring height-leaf boundary splits; bottom leaves match interior bottom-leaf splits and BOTH inside/outside height-leaf splits along silhouette edges so bottom and skirt vertices coincide exactly.
    - Vertical walls between adjacent leaves use a 2-pointer merge over the sorted distinct Z heights of the 4 grid cells incident to each corner, eliminating vertical T-junctions.
+   - Shared XY column vertices undergo a 7-pass Taubin contour relaxation (`smooth_columns`) along wall contour edges, clamped within `0.44 * cell_mm` and validated against flipping any incident horizontal triangle. Angled buildings, roads, rivers, and rounded borders become smooth diagonal faces while keeping vertical walls strictly vertical (`0` overhangs), watertight, 2-manifold, and Z-layer aligned.
 
 ## Independent Verification (`verify.blood`)
 

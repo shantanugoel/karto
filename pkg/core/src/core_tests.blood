@@ -336,8 +336,26 @@ test "rotated projection aligns bearing vector onto +Y and meshes cleanly" {
     let (hf, plan, _) = build_heightfield(map, cfg)
     assert plan.bands.len() == 5u64
     let _ = sanitize_heightfield(mut hf, cfg.profile)
-    let r = verify_mesh(mesh_heightfield(hf), cfg.profile)
+    let mesh = mesh_heightfield(hf)
+    let r = verify_mesh(mesh, cfg.profile)
     assert r.passed
+    assert r.watertight
+    assert r.manifold_edges
+    assert r.manifold_vertices
+    assert r.degenerate_tris == 0u64
+    assert r.overhang_tris == 0u64
+    assert r.euler_char == 2
+    assert r.layer_aligned
+
+    // Contour smoothing should create genuine diagonal vertical wall normals (not purely axis-aligned voxels).
+    let angled_walls: u64 = 0u64
+    for t in mesh.tris {
+        let (n, _) = tri_normal_and_area(mesh.vertices[t.a.to_u64()], mesh.vertices[t.b.to_u64()], mesh.vertices[t.c.to_u64()])
+        if std.f32.abs(n.z) < 0.01 && std.f32.abs(n.x) > 0.1 && std.f32.abs(n.y) > 0.1 {
+            angled_walls = angled_walls + 1u64
+        }
+    }
+    assert angled_walls > 20u64
 }
 
 test "swap plan recolor switches palette without rebuilding geometry" {

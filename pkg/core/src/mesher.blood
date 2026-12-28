@@ -9,6 +9,14 @@ priv struct VertKey {
     z: u32
 }
 
+/// Shared XY column key `(2*x, 2*y)` so all vertices at the same grid corner move together
+/// during contour relaxation, keeping vertical walls strictly vertical (0 overhangs).
+@derive(Copy, Eq, Hash)
+priv struct ColKey {
+    x2: u32
+    y2: u32
+}
+
 @derive(Copy, Eq)
 priv struct QuadLeaf {
     x0: u32
@@ -20,6 +28,15 @@ priv struct QuadLeaf {
 priv struct VertexTable {
     verts: Vec<Vec3f>
     map: Map<VertKey, u32>
+    col_map: Map<ColKey, u32>
+    col_orig_x: Vec<f32>
+    col_orig_y: Vec<f32>
+    col_cur_x: Vec<f32>
+    col_cur_y: Vec<f32>
+    col_verts: Vec<Vec<u32>>
+    col_nbs: Vec<Vec<u32>>
+    col_htris: Vec<Vec<(u32, u32, u32, bool)>>
+    vert_col: Vec<u32>
     half_cell: f64
     layer_h: f64
 }
@@ -28,6 +45,15 @@ priv fn VertexTable.new(cell_mm: f64, layer_h: f64) -> VertexTable {
     VertexTable {
         verts: []
         map: Map.new<VertKey, u32>()
+        col_map: Map.new<ColKey, u32>()
+        col_orig_x: []
+        col_orig_y: []
+        col_cur_x: []
+        col_cur_y: []
+        col_verts: []
+        col_nbs: []
+        col_htris: []
+        vert_col: []
         half_cell: cell_mm * 0.5
         layer_h
     }
@@ -42,9 +68,159 @@ priv fn VertexTable.intern(mut vt: VertexTable, x2: u32, y2: u32, z: u32) -> u32
     let vx = (x2.to_f64() * vt.half_cell).to_f32()
     let vy = (y2.to_f64() * vt.half_cell).to_f32()
     let vz = (z.to_f64() * vt.layer_h).to_f32()
+    let ck = ColKey { x2, y2 }
+    let cid = if vt.col_map.lookup(ck) is .Some(existing) {
+        existing
+    } else {
+        let nc = vt.col_orig_x.len().to_u32()
+        vt.col_orig_x.push(vx)
+        vt.col_orig_y.push(vy)
+        vt.col_cur_x.push(vx)
+        vt.col_cur_y.push(vy)
+        vt.col_verts.push([])
+        vt.col_nbs.push([])
+        vt.col_htris.push([])
+        vt.col_map.insert(ck, nc)
+        nc
+    }
+    vt.col_verts[cid.to_u64()].push(id)
+    vt.vert_col.push(cid)
     vt.verts.push(Vec3f.new(vx, vy, vz))
     vt.map.insert(k, id)
     id
+}
+
+priv fn push_unique_u32(mut list: Vec<u32>, val: u32) {
+    for x in list {
+        if x == val { return }
+    }
+    list.push(val)
+}
+
+priv fn VertexTable.add_contour_edge(mut vt: VertexTable, ca: u32, cb: u32) {
+    if ca == cb { return }
+    push_unique_u32(mut vt.col_nbs[ca.to_u64()], cb)
+    push_unique_u32(mut vt.col_nbs[cb.to_u64()], ca)
+}
+
+priv fn push_horiz_tri(mut vt: VertexTable, mut tris: Vec<Tri>, a: u32, b: u32, c: u32, is_top: bool) {
+    tris.push(Tri { a, b, c })
+    let ca = vt.vert_col[a.to_u64()]
+    let cb = vt.vert_col[b.to_u64()]
+    let cc = vt.vert_col[c.to_u64()]
+    let rec = (ca, cb, cc, is_top)
+    vt.col_htris[ca.to_u64()].push(rec)
+    if cb != ca {
+        vt.col_htris[cb.to_u64()].push(rec)
+    }
+    if cc != ca && cc != cb {
+        vt.col_htris[cc.to_u64()].push(rec)
+    }
+}
+
+priv fn horiz_tris_valid(
+    htris: [(u32, u32, u32, bool)],
+    col: u32,
+    cand_x: f32,
+    cand_y: f32,
+    cur_x: [f32],
+    cur_y: [f32],
+    min_area2: f32,
+) -> bool {
+    for tr in htris {
+        let x0 = if tr.0 == col { cand_x } else { cur_x[tr.0.to_u64()] }
+        let y0 = if tr.0 == col { cand_y } else { cur_y[tr.0.to_u64()] }
+        let x1 = if tr.1 == col { cand_x } else { cur_x[tr.1.to_u64()] }
+        let y1 = if tr.1 == col { cand_y } else { cur_y[tr.1.to_u64()] }
+        let x2 = if tr.2 == col { cand_x } else { cur_x[tr.2.to_u64()] }
+        let y2 = if tr.2 == col { cand_y } else { cur_y[tr.2.to_u64()] }
+        let area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if tr.3 {
+            if area2 < min_area2 { return false }
+        } else {
+            if area2 > -min_area2 { return false }
+        }
+    }
+    true
+}
+
+/// Applies Taubin contour relaxation on shared XY columns so angled buildings, roads,
+/// rivers, and rounded borders turn into crisp diagonal faces instead of voxel staircases.
+/// Because every vertex in a column shares the same XY offset and all incident horizontal
+/// triangles are checked against flipping, watertightness, 2-manifoldness, 0 overhangs,
+/// and exact Z layer alignment are strictly preserved.
+priv fn smooth_columns(mut vt: VertexTable, cell_mm: f64, max_x: f32, max_y: f32) {
+    let n_cols = vt.col_orig_x.len()
+    if n_cols == 0u64 { return }
+    let cell = cell_mm.to_f32()
+    let max_d = cell * 0.44
+    let sharp_thresh = cell * 2.5
+    let min_area2 = cell * cell * 0.005
+    let weights: [f32; 7] = [0.50, -0.52, 0.50, -0.52, 0.50, -0.52, 0.50]
+    let fracs: [f32; 4] = [1.0, 0.5, 0.25, 0.125]
+
+    for w in weights {
+        let snap_x = vt.col_cur_x.clone()
+        let snap_y = vt.col_cur_y.clone()
+        let sx = snap_x.view_of()
+        let sy = snap_y.view_of()
+        for c in 0u64..n_cols {
+            if vt.col_nbs[c].len() != 2u64 { continue }
+            let nb0 = vt.col_nbs[c][0].to_u64()
+            let nb1 = vt.col_nbs[c][1].to_u64()
+            let cx = sx[c]
+            let cy = sy[c]
+            let v1x = sx[nb0] - cx
+            let v1y = sy[nb0] - cy
+            let v2x = sx[nb1] - cx
+            let v2y = sy[nb1] - cy
+            let d1 = std.f32.sqrt(v1x * v1x + v1y * v1y)
+            let d2 = std.f32.sqrt(v2x * v2x + v2y * v2y)
+            if d1 < 1e-5 || d2 < 1e-5 { continue }
+            if d1 >= sharp_thresh && d2 >= sharp_thresh { continue }
+
+            let dmin = std.f32.min(std.f32.min(d1, d2), cell)
+            let nx = cx + w * 0.5 * dmin * (v1x / d1 + v2x / d2)
+            let ny = cy + w * 0.5 * dmin * (v1y / d1 + v2y / d2)
+            let ox = vt.col_orig_x[c]
+            let oy = vt.col_orig_y[c]
+            let tx = std.f32.clamp(ox + std.f32.clamp(nx - ox, -max_d, max_d), 0.0, max_x)
+            let ty = std.f32.clamp(oy + std.f32.clamp(ny - oy, -max_d, max_d), 0.0, max_y)
+
+            let base_x = vt.col_cur_x[c]
+            let base_y = vt.col_cur_y[c]
+            let dx = tx - base_x
+            let dy = ty - base_y
+            let cu = c.to_u32()
+            for frac in fracs {
+                let cand_x = base_x + dx * frac
+                let cand_y = base_y + dy * frac
+                if horiz_tris_valid(
+                    vt.col_htris[c].view_of(),
+                    cu,
+                    cand_x,
+                    cand_y,
+                    vt.col_cur_x.view_of(),
+                    vt.col_cur_y.view_of(),
+                    min_area2,
+                ) {
+                    vt.col_cur_x[c] = cand_x
+                    vt.col_cur_y[c] = cand_y
+                    break
+                }
+            }
+        }
+    }
+
+    for c in 0u64..n_cols {
+        let fx = vt.col_cur_x[c]
+        let fy = vt.col_cur_y[c]
+        for vi in vt.col_verts[c] {
+            let vu = vi.to_u64()
+            vt.verts[vu].x = fx
+            vt.verts[vu].y = fy
+        }
+    }
 }
 
 priv fn next_pow2(n: u64) -> u32 {
@@ -182,11 +358,18 @@ priv fn emit_vertical_wall(
     let ib: u64 = 0u64
     let na = za.len()
     let nb = zb.len()
+    let edge_added = false
     while ia + 1u64 < na || ib + 1u64 < nb {
         let cur_a = za[ia]
         let cur_b = zb[ib]
         let va = vt.intern(ax2, ay2, cur_a.to_u32())
         let vb = vt.intern(bx2, by2, cur_b.to_u32())
+        if !edge_added {
+            let ca = vt.vert_col[va.to_u64()]
+            let cb = vt.vert_col[vb.to_u64()]
+            vt.add_contour_edge(ca, cb)
+            edge_added = true
+        }
         let adv_a = if ia + 1u64 >= na {
             false
         } else if ib + 1u64 >= nb {
@@ -385,8 +568,8 @@ pub fn mesh_heightfield(hf: Heightfield) -> Mesh {
             let v1 = vt.intern(pts[1].0 * 2u32, pts[1].1 * 2u32, z)
             let v2 = vt.intern(pts[2].0 * 2u32, pts[2].1 * 2u32, z)
             let v3 = vt.intern(pts[3].0 * 2u32, pts[3].1 * 2u32, z)
-            tris.push(Tri { a: v0, b: v1, c: v2 })
-            tris.push(Tri { a: v0, b: v2, c: v3 })
+            push_horiz_tri(mut vt, mut tris, v0, v1, v2, true)
+            push_horiz_tri(mut vt, mut tris, v0, v2, v3, true)
         } else if n > 4u64 {
             let cx2 = lf.x0 * 2u32 + lf.size
             let cy2 = lf.y0 * 2u32 + lf.size
@@ -396,7 +579,7 @@ pub fn mesh_heightfield(hf: Heightfield) -> Mesh {
                 let p1 = pts[(i + 1u64) % n]
                 let v0 = vt.intern(p0.0 * 2u32, p0.1 * 2u32, z)
                 let v1 = vt.intern(p1.0 * 2u32, p1.1 * 2u32, z)
-                tris.push(Tri { a: vc, b: v0, c: v1 })
+                push_horiz_tri(mut vt, mut tris, vc, v0, v1, true)
             }
         }
     }
@@ -411,8 +594,8 @@ pub fn mesh_heightfield(hf: Heightfield) -> Mesh {
             let v1 = vt.intern(pts[1].0 * 2u32, pts[1].1 * 2u32, 0u32)
             let v2 = vt.intern(pts[2].0 * 2u32, pts[2].1 * 2u32, 0u32)
             let v3 = vt.intern(pts[3].0 * 2u32, pts[3].1 * 2u32, 0u32)
-            tris.push(Tri { a: v0, b: v2, c: v1 })
-            tris.push(Tri { a: v0, b: v3, c: v2 })
+            push_horiz_tri(mut vt, mut tris, v0, v2, v1, false)
+            push_horiz_tri(mut vt, mut tris, v0, v3, v2, false)
         } else if n > 4u64 {
             let cx2 = lf.x0 * 2u32 + lf.size
             let cy2 = lf.y0 * 2u32 + lf.size
@@ -422,7 +605,7 @@ pub fn mesh_heightfield(hf: Heightfield) -> Mesh {
                 let p1 = pts[(i + 1u64) % n]
                 let v0 = vt.intern(p0.0 * 2u32, p0.1 * 2u32, 0u32)
                 let v1 = vt.intern(p1.0 * 2u32, p1.1 * 2u32, 0u32)
-                tris.push(Tri { a: vc, b: v1, c: v0 })
+                push_horiz_tri(mut vt, mut tris, vc, v1, v0, false)
             }
         }
     }
@@ -487,5 +670,8 @@ pub fn mesh_heightfield(hf: Heightfield) -> Mesh {
         }
     }
 
+    let max_x = (hf.width.to_f64() * hf.cell_mm).to_f32()
+    let max_y = (hf.height.to_f64() * hf.cell_mm).to_f32()
+    smooth_columns(mut vt, hf.cell_mm, max_x, max_y)
     Mesh { vertices: move vt.verts, tris: move tris }
 }

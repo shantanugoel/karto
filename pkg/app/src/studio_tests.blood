@@ -136,6 +136,24 @@ test "3D pan tool, map bearing rotation, rotated pan drag, and finer detail pres
     assert std.f64.abs(detail_cell_mm(2u64) - 0.18) < 1e-6
 }
 
+test "compact sidebar draws cleanly at minimum and default window sizes" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    let sh = ui.FakeShell {}
+    let scene_min = ui.Scene.open<StudioMsg>(512u64, 1040.0, 680.0)
+    let _ = st.update_viewport_size(1040.0, 680.0, 2.0)
+    let _ = scene_min.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    let demo = core.sample_demo_map(st.center)
+    st.build_from_map(demo, "COMPACT")
+    let _ = scene_min.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    let scene_def = ui.Scene.open<StudioMsg>(512u64, 1340.0, 860.0)
+    let _ = st.update_viewport_size(1340.0, 860.0, 2.0)
+    let _ = scene_def.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+    studio_on_pure(mut st, .SetTab(0u64))
+    let _ = scene_def.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+}
+
 test "slugify_filename creates clean STL stems" {
     assert slugify_filename("Shibuya, Tokyo!") == "shibuya_tokyo"
     assert slugify_filename("   ") == "map_plaque"

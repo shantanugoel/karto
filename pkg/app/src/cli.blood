@@ -159,7 +159,7 @@ priv fn run_preview(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let cam = render.OrbitCamera.fit_bounds(mesh.bounds())
     let opts = render.Render3dOpts { mode, slice_enabled: slice_on, slice_z_mm: slice_z, ..render.Render3dOpts {} }
-    let fb = render.render_mesh_3d(640u64, 480u64, mesh, .Some(report), .None, cam, opts)
+    let fb = render.render_mesh_3d(960u64, 720u64, mesh, .Some(report), .None, cam, opts)
     let ppm = render.encode_ppm(fb)
     std.sys.Fs.write(out_path, ppm) catch { e => {
         std.sys.Stdio.eprintln("error: failed to write $out_path: $e")
@@ -338,7 +338,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
 
         if preview_path.len() > 0u64 {
             let cam = render.OrbitCamera.fit_bounds(mesh.bounds())
-            let fb = render.render_mesh_3d(640u64, 480u64, mesh, .Some(report), .Some(plan), cam, render.Render3dOpts {})
+            let fb = render.render_mesh_3d(960u64, 720u64, mesh, .Some(report), .Some(plan), cam, render.Render3dOpts {})
             std.sys.Fs.write(preview_path, render.encode_ppm(fb)) catch { e =>
                 std.sys.Stdio.eprintln("warning: failed to write preview $preview_path: $e")
             }
