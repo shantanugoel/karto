@@ -408,6 +408,22 @@ pub fn parse_nominatim_json(json_str: str) -> Vec<GeoSearchResult> fails { CoreE
         }
         let coord = GeoCoord { lat, lon }
         let boundary = parse_nominatim_boundary(item, coord)
+        let dup_idx: i64 = -1
+        for j in 0u64..out.len() {
+            if out[j].display_name == display {
+                dup_idx = j.to_i64()
+                break
+            }
+        }
+        if dup_idx >= 0 {
+            let k = dup_idx.to_u64()
+            if out[k].boundary is .None {
+                if boundary is .Some(b) {
+                    out[k].boundary = .Some(move b)
+                }
+            }
+            continue
+        }
         out.push(GeoSearchResult {
             display_name: move display
             short_name: move short

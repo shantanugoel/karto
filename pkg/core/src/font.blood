@@ -339,10 +339,110 @@ priv fn upper_ascii(b: u8) -> u8 {
     if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
 }
 
+priv fn push_ascii_str(mut buf: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        buf.push_byte(s.byte(i))
+    }
+}
+
+/// Folds UTF-8 Latin-1 Supplement and common Latin Extended-A diacritics to ASCII
+/// (preserving case) so international names like "Montréal" and "Zürich" emboss cleanly.
+/// Non-Latin multi-byte UTF-8 sequences are skipped safely without splitting codepoints.
+pub fn fold_latin_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            buf.push_byte(b0)
+            i = i + 1u64
+        } else if (b0 == 0xC3u8 || b0 == 0xC4u8 || b0 == 0xC5u8) && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64)
+            if b0 == 0xC3u8 {
+                if b1 >= 0x80u8 && b1 <= 0x85u8 { buf.push_byte(65u8) } // À-Å -> A
+                else if b1 == 0x86u8 { push_ascii_str(mut buf, "AE") } // Æ
+                else if b1 == 0x87u8 { buf.push_byte(67u8) } // Ç
+                else if b1 >= 0x88u8 && b1 <= 0x8Bu8 { buf.push_byte(69u8) } // È-Ë
+                else if b1 >= 0x8Cu8 && b1 <= 0x8Fu8 { buf.push_byte(73u8) } // Ì-Ï
+                else if b1 == 0x90u8 { buf.push_byte(68u8) } // Ð
+                else if b1 == 0x91u8 { buf.push_byte(78u8) } // Ñ
+                else if (b1 >= 0x92u8 && b1 <= 0x96u8) || b1 == 0x98u8 { buf.push_byte(79u8) } // Ò-Ö, Ø
+                else if b1 >= 0x99u8 && b1 <= 0x9Cu8 { buf.push_byte(85u8) } // Ù-Ü
+                else if b1 == 0x9Du8 { buf.push_byte(89u8) } // Ý
+                else if b1 == 0x9Fu8 { push_ascii_str(mut buf, "ss") } // ß
+                else if b1 >= 0xA0u8 && b1 <= 0xA5u8 { buf.push_byte(97u8) } // à-å
+                else if b1 == 0xA6u8 { push_ascii_str(mut buf, "ae") } // æ
+                else if b1 == 0xA7u8 { buf.push_byte(99u8) } // ç
+                else if b1 >= 0xA8u8 && b1 <= 0xABu8 { buf.push_byte(101u8) } // è-ë
+                else if b1 >= 0xACu8 && b1 <= 0xAFu8 { buf.push_byte(105u8) } // ì-ï
+                else if b1 == 0xB0u8 { buf.push_byte(100u8) } // ð
+                else if b1 == 0xB1u8 { buf.push_byte(110u8) } // ñ
+                else if (b1 >= 0xB2u8 && b1 <= 0xB6u8) || b1 == 0xB8u8 { buf.push_byte(111u8) } // ò-ö, ø
+                else if b1 >= 0xB9u8 && b1 <= 0xBCu8 { buf.push_byte(117u8) } // ù-ü
+                else if b1 == 0xBDu8 || b1 == 0xBFu8 { buf.push_byte(121u8) } // ý, ÿ
+            } else if b0 == 0xC4u8 {
+                if b1 == 0x80u8 || b1 == 0x82u8 || b1 == 0x84u8 { buf.push_byte(65u8) } // Ā Ă Ą
+                else if b1 == 0x81u8 || b1 == 0x83u8 || b1 == 0x85u8 { buf.push_byte(97u8) } // ā ă ą
+                else if b1 == 0x86u8 || b1 == 0x8Cu8 { buf.push_byte(67u8) } // Ć Č
+                else if b1 == 0x87u8 || b1 == 0x8Du8 { buf.push_byte(99u8) } // ć č
+                else if b1 == 0x8Eu8 || b1 == 0x90u8 { buf.push_byte(68u8) } // Ď Đ
+                else if b1 == 0x8Fu8 || b1 == 0x91u8 { buf.push_byte(100u8) } // ď đ
+                else if b1 == 0x92u8 || b1 == 0x98u8 || b1 == 0x9Au8 { buf.push_byte(69u8) } // Ē Ę Ě
+                else if b1 == 0x93u8 || b1 == 0x99u8 || b1 == 0x9Bu8 { buf.push_byte(101u8) } // ē ę ě
+                else if b1 == 0x9Eu8 { buf.push_byte(71u8) } // Ğ
+                else if b1 == 0x9Fu8 { buf.push_byte(103u8) } // ğ
+                else if b1 == 0xAAu8 || b1 == 0xB0u8 { buf.push_byte(73u8) } // Ī İ
+                else if b1 == 0xABu8 || b1 == 0xB1u8 { buf.push_byte(105u8) } // ī ı
+            } else {
+                // b0 == 0xC5
+                if b1 == 0x81u8 { buf.push_byte(76u8) } // Ł
+                else if b1 == 0x82u8 { buf.push_byte(108u8) } // ł
+                else if b1 == 0x83u8 || b1 == 0x87u8 { buf.push_byte(78u8) } // Ń Ň
+                else if b1 == 0x84u8 || b1 == 0x88u8 { buf.push_byte(110u8) } // ń ň
+                else if b1 == 0x8Cu8 || b1 == 0x90u8 { buf.push_byte(79u8) } // Ō Ő
+                else if b1 == 0x8Du8 || b1 == 0x91u8 { buf.push_byte(111u8) } // ō ő
+                else if b1 == 0x92u8 { push_ascii_str(mut buf, "OE") } // Œ
+                else if b1 == 0x93u8 { push_ascii_str(mut buf, "oe") } // œ
+                else if b1 == 0x94u8 || b1 == 0x98u8 { buf.push_byte(82u8) } // Ŕ Ř
+                else if b1 == 0x95u8 || b1 == 0x99u8 { buf.push_byte(114u8) } // ŕ ř
+                else if b1 == 0x9Au8 || b1 == 0x9Eu8 || b1 == 0xA0u8 { buf.push_byte(83u8) } // Ś Ş Š
+                else if b1 == 0x9Bu8 || b1 == 0x9Fu8 || b1 == 0xA1u8 { buf.push_byte(115u8) } // ś ş š
+                else if b1 == 0xA2u8 || b1 == 0xA4u8 { buf.push_byte(84u8) } // Ţ Ť
+                else if b1 == 0xA3u8 || b1 == 0xA5u8 { buf.push_byte(116u8) } // ţ ť
+                else if b1 == 0xAAu8 || b1 == 0xAEu8 || b1 == 0xB0u8 { buf.push_byte(85u8) } // Ū Ů Ű
+                else if b1 == 0xABu8 || b1 == 0xAFu8 || b1 == 0xB1u8 { buf.push_byte(117u8) } // ū ů ű
+                else if b1 == 0xB9u8 || b1 == 0xBBu8 || b1 == 0xBDu8 { buf.push_byte(90u8) } // Ź Ż Ž
+                else if b1 == 0xBAu8 || b1 == 0xBCu8 || b1 == 0xBEu8 { buf.push_byte(122u8) } // ź ż ž
+            }
+            i = i + 2u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            i = i + 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            i = i + 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            i = i + 4u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_slice(buf.view_of()) catch { _ => "" }
+}
+
+/// Returns true if `text` contains at least one character supported by the embossed stroke font.
+pub fn has_printable_glyphs(text: str) -> bool {
+    let folded = fold_latin_ascii(text)
+    for i in 0u64..folded.len() {
+        let ch = upper_ascii(folded.byte(i))
+        if glyph_strokes(ch).len() > 0u64 { return true }
+    }
+    false
+}
+
 /// Lays out `text` centered inside `max_width_mm` x `max_height_mm` with stroke width `>= min_stroke_mm`.
 /// Returns `.None` if the title cannot fit legibly at printable stroke dimensions.
 pub fn layout_title(text: str, max_width_mm: f64, max_height_mm: f64, min_stroke_mm: f64) -> Option<TextLayout> {
-    let trimmed = text.trim()
+    let trimmed = fold_latin_ascii(text.trim())
     if trimmed.len() == 0 || max_width_mm < 10.0 || max_height_mm < 3.0 {
         return .None
     }
@@ -399,7 +499,7 @@ pub fn layout_title(text: str, max_width_mm: f64, max_height_mm: f64, min_stroke
 
 /// Lays out a compact uppercase subtitle (such as geographic coordinates) beneath the title.
 pub fn layout_subtitle(text: str, max_width_mm: f64, max_height_mm: f64, min_stroke_mm: f64) -> Option<TextLayout> {
-    let trimmed = text.trim()
+    let trimmed = fold_latin_ascii(text.trim())
     if trimmed.len() == 0 || max_width_mm < 10.0 || max_height_mm < 2.2 {
         return .None
     }

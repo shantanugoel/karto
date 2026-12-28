@@ -223,7 +223,15 @@ priv fn strip_ext(path: str) -> str {
     }
 }
 
-priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
+priv fn resolve_studio_dirs() -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let home = if std.sys.Env.var("HOME") is .Some(h) { h } else { "" }
+    if home.len() == 0u64 { return ("", "") }
+    let dl = std.path.join(home, "Downloads")
+    let def_dir = if (std.sys.Fs.exists(dl) catch { _ => false }) { dl } else { home.clone() }
+    (home, def_dir)
+}
+
+priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
     let place = ""
     let has_lat = false
     let has_lon = false
@@ -408,6 +416,11 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
         }
     }
 
+    let (home_dir, export_dir) = resolve_studio_dirs()
+    out_path = resolve_export_path(out_path, home_dir, "")
+    if threemf_path.len() > 0u64 { threemf_path = resolve_export_path(threemf_path, home_dir, "") }
+    if preview_path.len() > 0u64 { preview_path = resolve_export_path(preview_path, home_dir, "") }
+
     provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
         let center = core.GeoCoord.new(lat, lon)
         let label = if title.len() > 0u64 { title.clone() } else if place.len() > 0u64 { place.clone() } else { "MAP PLAQUE" }
@@ -547,7 +560,23 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
         } else {
             .None
         }
-        if auto_mode && !use_demo && !coaster_mode {
+        if map.is_empty() && (use_terrain || auto_mode) && !use_demo && !coaster_mode {
+            if terrain_opt is .Some(tg) {
+                let span_m = core.terrain_relief_span_m(tg, center, radius_m)
+                if span_m >= 15.0 {
+                    use_terrain = true
+                    cfg.use_terrain = true
+                    cfg.max_height_mm = std.f64.max(cfg.max_height_mm, 18.0)
+                    std.sys.Stdio.eprintln("DEM-only mountain mode: ${core.fmt_fixed(span_m, 0u64)}m terrain relief detected")
+                } else {
+                    std.sys.Stdio.eprintln("error: no buildings, roads, or terrain relief found here")
+                    return 1u8
+                }
+            } else {
+                std.sys.Stdio.eprintln("error: no buildings, roads, or terrain relief found here")
+                return 1u8
+            }
+        } else if auto_mode && !use_demo && !coaster_mode {
             if terrain_opt is .Some(tg) {
                 let span_m = core.terrain_relief_span_m(tg, center, radius_m)
                 if span_m >= 45.0 {
@@ -675,6 +704,8 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
 
         if open_view {
             let st = StudioState.new_default(cache_dir)
+            st.home_dir = home_dir
+            st.export_dir = export_dir
             st.center = center
             st.radius_m = radius_m.to_f32()
             st.bearing_deg = bearing_deg.to_f32()
@@ -689,8 +720,11 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
 
 pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
     let cache_dir = mapdata.default_cache_dir()
+    let (home_dir, export_dir) = resolve_studio_dirs()
     if args.len() == 0u64 {
         let st = StudioState.new_default(cache_dir)
+        st.home_dir = home_dir
+        st.export_dir = export_dir
         provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
             return run_studio(mut st)
         }
@@ -702,6 +736,8 @@ pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         0u8
     } else if cmd == "studio" {
         let st = StudioState.new_default(cache_dir)
+        st.home_dir = home_dir
+        st.export_dir = export_dir
         provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
             run_studio(mut st)
         }
@@ -716,7 +752,7 @@ pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
             std.sys.Stdio.eprintln("error: view requires an STL file path")
             return 2u8
         }
-        let path = rest[0]
+        let path = resolve_export_path(rest[0], home_dir, "")
         let bytes = std.sys.Fs.read(path) catch { e => {
             std.sys.Stdio.eprintln("error: could not read $path: $e")
             return 1u8
@@ -727,6 +763,8 @@ pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         } }
         let report = core.verify_mesh(mesh, core.PrinterProfile.default())
         let st = StudioState.new_default(cache_dir)
+        st.home_dir = home_dir
+        st.export_dir = export_dir
         st.apply_built_model(path, .None, move mesh, move report, .None, [])
         provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
             run_studio(mut st)

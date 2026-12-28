@@ -136,6 +136,30 @@ pub enum JobReq {
         cached_osm: Option<core.OsmMap>
         osm_key: str
     }
+    ExportStl {
+        seq: u64
+        out_path: str
+        mesh: core.Mesh
+        plan: Option<core.LayerSwapPlan>
+        model_name: str
+    }
+    Export3mf {
+        seq: u64
+        out_path: str
+        hf: core.Heightfield
+        plan: core.LayerSwapPlan
+        model_name: str
+        use_terrain: bool
+    }
+    ExportTileGrid {
+        seq: u64
+        stem: str
+        as_stl: bool
+        map: core.OsmMap
+        terrain: Option<core.TerrainGrid>
+        cfg: core.BuildConfig
+        model_name: str
+    }
 }
 
 /// Response returned from the background job worker.
@@ -158,6 +182,7 @@ pub enum JobRes {
         from_cache: bool
         err: str
     }
+    ExportDone { seq: u64, msg: str }
 }
 
 /// Request sent to the background tile fetcher worker.
@@ -182,6 +207,8 @@ pub struct StudioState {
     pub vp_h_3d: f32 = DEFAULT_VP_H
     pub dpi: f32 = 1.0
     pub cache_dir: str = ""
+    pub home_dir: str = ""
+    pub export_dir: str = ""
     pub presets: Vec<LocationPreset> = []
     pub search_field: ui.TextField = ui.TextField {}
     pub title_field: ui.TextField = ui.TextField {}
@@ -268,6 +295,8 @@ pub struct StudioState {
     pub has_model: bool = false
     pub building: bool = false
     pub build_seq: u64 = 0u64
+    pub exporting: bool = false
+    pub export_seq: u64 = 0u64
     pub model_name: str = ""
     pub last_hf: Option<core.Heightfield> = .None
     pub mesh: core.Mesh = core.Mesh.empty()
@@ -665,19 +694,29 @@ priv fn select_suggestion(mut s: StudioState, idx: u64) {
     if hit.boundary is .Some(b) {
         s.center = b.bbox_center()
         s.radius_m = b.suggested_radius_m(s.center).to_f32()
-        if s.auto_mode && s.product_idx != 1u64 && s.size_mm < 180.0 {
-            s.size_mm = 180.0
+        if s.base_idx == 2u64 {
+            s.active_mask = .None
+            s.region_idx = 0u64
+            s.status_is_err = false
+            s.status_msg = "Selected '${hit.short_name}' for 2x2 Art. Drag to refine, then Build 3D Map."
+        } else {
+            if s.auto_mode && s.base_idx != 1u64 && s.size_mm < 180.0 {
+                s.size_mm = 180.0
+            }
+            if s.base_idx != 3u64 {
+                s.outer_mode_idx = 3u64
+            }
+            s.active_mask = .Some(core.AreaMask {
+                name: hit.short_name.clone()
+                polygons: b.polygons.clone()
+                exclude: false
+                outer_mode: outer_mode_from_idx(s.outer_mode_idx)
+            })
+            s.region_idx = 6u64
+            s.mask_exclude = false
+            s.status_is_err = false
+            s.status_msg = "Selected '${hit.short_name}' boundary. Pick a Base Board or Clear to reset, then Build 3D Map."
         }
-        s.active_mask = .Some(core.AreaMask {
-            name: hit.short_name.clone()
-            polygons: b.polygons.clone()
-            exclude: false
-            outer_mode: outer_mode_from_idx(s.outer_mode_idx)
-        })
-        s.region_idx = 6u64
-        s.mask_exclude = false
-        s.status_is_err = false
-        s.status_msg = "Selected '${hit.short_name}' boundary. Pick Base/Flat/Cutout or Clear Mask, then Build 3D Map."
     } else {
         s.active_mask = .None
         s.status_is_err = false
@@ -851,6 +890,9 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.product_idx = 3u64
                     s.tile_grid = 1u64
                     s.outer_mode_idx = 2u64
+                    if s.region_idx >= 1u64 && s.region_idx <= 5u64 {
+                        s.shape_idx = s.region_idx - 1u64
+                    }
                     if s.active_mask is .Some(m) {
                         let upd = m.clone()
                         upd.outer_mode = .Cutout
@@ -1027,19 +1069,41 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 s.radius_m = p.radius_m.to_f32()
                 s.zoom_f = p.zoom.to_f64()
                 s.title_field.set(p.title)
+                s.search_field.set("")
+                s.suggestions.clear()
+                s.suggestion_idx = -1
+                s.search_debounce_pending = false
                 s.boundary_query = p.boundary_query.clone()
-                s.use_terrain = p.use_terrain
                 s.theme_idx = p.theme_idx
                 s.draft_mask_pts.clear()
-                if (s.product_idx == 3u64 || s.region_idx == 6u64) && p.boundary_query.len() > 0u64 {
+                if s.base_idx == 1u64 {
+                    s.use_terrain = false
+                    s.show_buildings = false
+                    s.max_height_mm = 4.6
+                    s.size_mm = 98.0
+                    s.product_idx = 1u64
                     s.active_mask = .None
-                    s.pending_io = .FetchBoundary
+                    s.region_idx = 0u64
+                } else if s.base_idx == 2u64 {
+                    s.tile_grid = 2u64
+                    s.shape_idx = 0u64
+                    s.show_frame = false
+                    s.product_idx = 4u64
+                    s.use_terrain = p.use_terrain
+                    s.active_mask = .None
+                    s.region_idx = 0u64
                 } else {
-                    if s.active_mask is .Some(_) {
+                    s.use_terrain = p.use_terrain
+                    if (s.product_idx == 3u64 || s.region_idx == 6u64) && p.boundary_query.len() > 0u64 {
                         s.active_mask = .None
-                        s.region_idx = 0u64
+                        s.pending_io = .FetchBoundary
+                    } else {
+                        if s.active_mask is .Some(_) {
+                            s.active_mask = .None
+                            s.region_idx = 0u64
+                        }
+                        s.product_idx = if p.use_terrain { 2u64 } else { 0u64 }
                     }
-                    s.product_idx = if p.use_terrain { 2u64 } else { 0u64 }
                 }
                 s.show_suggestions = false
                 s.map_dirty = true
@@ -1317,7 +1381,10 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.map_dirty = true
             s.pending_io = .FetchTiles
         }
-        .SetShape(i) => { s.shape_idx = i; s.map_dirty = true }
+        .SetShape(i) => {
+            s.shape_idx = if s.base_idx == 2u64 { 0u64 } else { i }
+            s.map_dirty = true
+        }
         .SetSizeMm(v) => { s.size_mm = v }
         .SetDetail(i) => { s.detail_idx = i }
         .SetSimplify(i) => { s.simplify_idx = i }
@@ -1568,7 +1635,13 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             border: .Some(t.border)
             clip_children: true
         })
-        v.col("map_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
+        let sugg_h = if s.show_suggestions && s.suggestions.len() > 0u64 {
+            s.suggestions.len().to_f32() * 32.0 + 18.0
+        } else {
+            0.0
+        }
+        let map_h = std.f32.max(200.0, s.vp_h - sugg_h)
+        v.col("map_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: map_h }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
             if !s.map_img.is_none() {
                 v.image("map_img", ui.Size { w: s.vp_w, h: s.vp_h }, s.map_img)
             } else {
@@ -1797,8 +1870,11 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         })
         ui.kit.slider(mut v, "rot", "Rotation", s.bearing_deg, ui.kit.SliderSpec { min: -180.0, max: 180.0, step: 1.0, width: 330.0 }, .Dark, |val| .SetBearing(val))
 
-        let shapes: [str; 5] = ["Rect", "Round", "Circle", "Hex", "Oct"]
-        ui.kit.segments(mut v, "shape", shapes, s.shape_idx, 330.0, .Dark, |i| .SetShape(i))
+        if s.base_idx == 0u64 || s.base_idx == 1u64 {
+            v.text("bsh_l", "Base Shape", lbl_st)
+            let shapes: [str; 5] = ["Rect", "Round", "Circle", "Hex", "Oct"]
+            ui.kit.segments(mut v, "shape", shapes, s.shape_idx, 330.0, .Dark, |i| .SetShape(i))
+        }
 
         v.row("sz_fr", ui.Box { h: .Hug, gap: 10.0, align: .Center }, |mut v| {
             v.col("sz_col", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
@@ -1815,8 +1891,8 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         // Show region/mask controls when a boundary or custom mask is active or Mask/Cutout tool is selected.
         if (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 || s.map_tool_idx == 2u64 || s.product_idx == 3u64 {
             v.row("mask_row", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                let outer_lbls: [str; 4] = ["Base", "Flat", "Cutout", "Board"]
-                ui.kit.segments(mut v, "outer_m", outer_lbls, s.outer_mode_idx, 198.0, .Dark, |i| .SetOuterMode(i))
+                let outer_lbls: [str; 4] = ["Base", "Flat", "Cut", "Board"]
+                ui.kit.segments(mut v, "outer_m", outer_lbls, s.outer_mode_idx, 208.0, .Dark, |i| .SetOuterMode(i))
                 ui.kit.button(mut v, "m_inv", if s.mask_exclude { "Excl" } else { "Keep" }, ui.kit.ButtonStyle { kind: if s.mask_exclude { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleMaskExclude)
                 if s.active_mask is .None && s.draft_mask_pts.len() == 0u64 {
                     ui.kit.button(mut v, "m_fetch", "Region", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FetchCurrentBoundary)
@@ -1867,6 +1943,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             })
         })
 
+        v.text("simp_l", "Simplify", lbl_st)
         let simps: [str; 4] = ["Auto", "Off", "Light", "Strong"]
         ui.kit.segments(mut v, "simp", simps, s.simplify_idx, 330.0, .Dark, |i| .SetSimplify(i))
 
@@ -1984,6 +2061,10 @@ priv fn draw_preview_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
     let t = ui.Theme.dark()
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    if s.build_warnings.len() > 0u64 {
+        ui.kit.callout(mut v, "warn_box_s", .Warn, "Note", s.build_warnings[0], .Dark)
+    }
 
     if s.report is .Some(r) {
         let heading = if r.passed { "Ready to Print (DFM PASS)" } else { "Check Print Warnings" }
@@ -2123,16 +2204,24 @@ priv fn draw_preview_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
     let is_grid = s.tile_grid == 2u64
     let hdr_sub = if is_grid { "4x 200mm plates" } else { "Compressed .3MF / .STL" }
     compact_card(mut v, "exp_card", "Export for Bambu / Slicer", hdr_sub, false, |mut v| {
-        let primary_lbl = if is_grid { "Export 2x2 .3MF Grid" } else { "Export .3MF (AMS)" }
+        let primary_lbl = if s.exporting {
+            "Exporting..."
+        } else if is_grid {
+            "Export 2x2 .3MF Grid"
+        } else {
+            "Export .3MF (AMS)"
+        }
+        let sec_lbl = if is_grid { "4 STL" } else { "STL" }
         let submit_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
         let btn_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
+        let dis = !s.has_model || s.exporting
         studio_text_field(mut v, "out_path", "Output filename (.3mf / .stl)", s.export_field.clone(), .Export, move submit_msg, |move c| .ExportEdit(move c))
         v.row("exp_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "save3mf", primary_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: !s.has_model }, .Dark, move btn_msg)
-            ui.kit.button(mut v, "save", "STL", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: !s.has_model }, .Dark, .ExportStl)
+            ui.kit.button(mut v, "save3mf", primary_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: dis }, .Dark, move btn_msg)
+            ui.kit.button(mut v, "save", sec_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: dis }, .Dark, .ExportStl)
         })
         if s.export_msg.len() > 0u64 {
-            ui.kit.callout(mut v, "exp_msg", if s.export_msg.starts_with("Saved") { .Ok } else { .Warn }, "", s.export_msg, .Dark)
+            ui.kit.callout(mut v, "exp_msg", if s.export_msg.starts_with("Saved") { .Ok } else if s.export_msg.starts_with("Exporting") { .Info } else { .Warn }, "", s.export_msg, .Dark)
         }
     })
 }
@@ -2158,11 +2247,13 @@ pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
             let active_tab: u64 = if s.tab is .Preview3d { 1u64 } else { 0u64 }
             ui.kit.tabs(mut v, "tabs", tabs, active_tab, .Pill, .Dark, |i| .SetTab(i))
             v.space()
-            if s.building || s.searching {
+            if s.building || s.searching || s.exporting {
                 ui.kit.spinner(mut v, "top_spin", 16.0, t.accent)
             }
             let (badge_txt, tone): (str, ui.kit.BadgeTone) = if s.building {
                 ("BUILDING", .Accent)
+            } else if s.exporting {
+                ("EXPORTING", .Accent)
             } else if s.report is .Some(r) {
                 if r.passed { ("DFM PASS", .Ok) } else { ("DFM WARN", .Danger) }
             } else {
@@ -2209,135 +2300,46 @@ priv fn swap_ext(path: str, new_ext: str) -> str {
     }
 }
 
-priv fn export_3mf_sync(mut s: StudioState) needs { std.sys.Fs } {
-    if !s.has_model {
-        s.export_msg = "Build a 3D map first."
-        return
+/// Expands leading `~/` to `home_dir` and places bare filenames into `default_dir`
+/// so launching the app bundle from Finder (where CWD is `/`) always exports cleanly.
+pub fn resolve_export_path(raw: str, home_dir: str, default_dir: str) -> str {
+    let t = raw.trim()
+    if t.len() == 0u64 { return "" }
+    if t == "~" && home_dir.len() > 0u64 { return home_dir.clone() }
+    if t.starts_with("~/") && home_dir.len() > 0u64 {
+        return std.path.join(home_dir, t[2..t.len()].clone())
     }
-    let raw = s.export_field.value.trim()
-    if raw.len() == 0u64 {
-        s.export_msg = "Enter an output .3mf filename."
-        return
+    if !t.contains("/") && default_dir.len() > 0u64 {
+        return std.path.join(default_dir, t)
     }
-    let out_path = swap_ext(raw, ".3mf")
-    let bytes: Vec<u8> = []
-    if s.last_hf is .Some(hf_ref) {
-        if s.swap_plan is .Some(plan_ref) {
-            bytes = core.encode_3mf_multicolor_ex(hf_ref, plan_ref, s.model_name, s.use_terrain)
-        } else {
-            s.export_msg = "Build a map (not an imported STL) to export multi-color .3MF."
-            return
-        }
-    } else {
-        s.export_msg = "Build a map (not an imported STL) to export multi-color .3MF."
-        return
-    }
-    let kb = bytes.len() / 1024u64
-    std.sys.Fs.write(out_path, bytes) catch { e => {
-        s.export_msg = "Save failed: $e"
-        return
-    } }
-    s.export_msg = "Saved $out_path ($kb KB) ready for Bambu Studio AMS."
-}
-
-priv fn export_tile_grid_sync(mut s: StudioState) needs { std.sys.Fs } {
-    if !s.has_model {
-        s.export_msg = "Build a 3D map first."
-        return
-    }
-    let raw = s.export_field.value.trim()
-    let stem = if raw.len() > 0u64 {
-        let base = swap_ext(raw, "")
-        if base.len() > 0u64 { base } else { slugify_filename(s.model_name) }
-    } else {
-        slugify_filename(s.model_name)
-    }
-    let map = if s.cached_osm is .Some(m) {
-        m.clone()
-    } else {
-        core.sample_demo_map(s.center)
-    }
-    let base_cfg = s.current_config()
-    let elev_ov: Option<(f64, f64)> = if s.cached_terrain is .Some(tg) {
-        let mn: f64 = 1e9
-        let mx: f64 = -1e9
-        for ev in tg.elev_m {
-            let ef = ev.to_f64()
-            if ef < mn { mn = ef }
-            if ef > mx { mx = ef }
-        }
-        if mx > mn { .Some((mn, mx)) } else { .None }
-    } else {
-        .None
-    }
-    let tv: Option<view core.TerrainGrid> = if s.cached_terrain is .Some(tg) { .Some(tg) } else { .None }
-    let total_kb: u64 = 0u64
-    for row in 0u64..2u64 {
-        for col in 0u64..2u64 {
-            let (sc, sr) = core.tile_sub_center(base_cfg.center, base_cfg.radius_m, base_cfg.bearing_deg, row, col, 2u64)
-            let tcfg = core.BuildConfig {
-                center: sc
-                radius_m: sr
-                shape: .Rect
-                show_frame: false
-                title: ""
-                terrain_elev_override: elev_ov
-                ..base_cfg.clone()
-            }
-            let (hf, plan, _) = core.build_heightfield_with_terrain(map, tv, tcfg)
-            let _ = core.sanitize_heightfield(mut hf, tcfg.profile)
-            let tname = "${s.model_name} R${row + 1u64}C${col + 1u64}"
-            let bytes = core.encode_3mf_multicolor_ex(hf, plan, tname, tcfg.use_terrain)
-            let tpath = "${stem}_r${row + 1u64}c${col + 1u64}.3mf"
-            std.sys.Fs.write(tpath, bytes) catch { e => {
-                s.export_msg = "Tile save failed ($tpath): $e"
-                return
-            } }
-            total_kb = total_kb + (bytes.len() / 1024u64)
-        }
-    }
-    s.export_msg = "Saved 4 plates: ${stem}_r1c1..r2c2.3mf ($total_kb KB total)."
-}
-
-priv fn export_stl_sync(mut s: StudioState) needs { std.sys.Fs } {
-    if !s.has_model {
-        s.export_msg = "Build a 3D map first."
-        return
-    }
-    let raw = s.export_field.value.trim()
-    if raw.len() == 0u64 {
-        s.export_msg = "Enter an output .stl filename."
-        return
-    }
-    let out_path = swap_ext(raw, ".stl")
-    let bytes = core.encode_binary_stl(s.mesh, "MapTo3D Studio ${s.model_name}")
-    let kb = bytes.len() / 1024u64
-    std.sys.Fs.write(out_path, bytes) catch { e => {
-        s.export_msg = "Save failed: $e"
-        return
-    } }
-    if s.swap_plan is .Some(plan) {
-        let guide_path = "${out_path[0..out_path.len() - 4u64]}_swaps.txt"
-        let saved_guide = try {
-            std.sys.Fs.write(guide_path, std.bytes.of_str(plan.format_guide()))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !saved_guide {
-            s.export_msg = "Saved $out_path ($kb KB) (swap guide write failed)."
-            return
-        }
-    }
-    s.export_msg = "Saved $out_path ($kb KB) + filament swap guide."
+    t.clone()
 }
 
 priv fn err_msg_map(msg: str) -> str { msg.clone() }
 
+priv fn build_err_res(seq: u64, label: str, cfg: core.BuildConfig, osm_key: str, err: str) -> JobRes {
+    .BuildDone {
+        seq
+        label: label.clone()
+        hf: .None
+        mesh: core.Mesh.empty()
+        report: core.verify_mesh(core.Mesh.empty(), cfg.profile)
+        plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }
+        warnings: []
+        osm_map: core.OsmMap.empty()
+        osm_key: osm_key.clone()
+        terrain: .None
+        used_terrain: false
+        auto_note: ""
+        from_cache: false
+        err: err.clone()
+    }
+}
+
 priv fn run_job_worker(
     rx: std.sync.Channel<JobReq>,
     tx: std.sync.Sink<JobRes>,
-) needs { mapdata.MapHttp, mapdata.MapCache } {
+) needs { mapdata.MapHttp, mapdata.MapCache, std.sys.Fs } {
     loop {
         let req = rx.recv() catch { _ => break }
         match move req {
@@ -2361,10 +2363,15 @@ priv fn run_job_worker(
                 let res = try {
                     mapdata.search_places(query, mapdata.FetchOpts { timeout_s: 12u64, ..mapdata.FetchOpts.default() })?
                 } catch {
-                    _ => {
-                        let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Could not fetch region boundary." })
-                        continue
-                    }
+                    mapdata.MapIoError.Network { msg } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Boundary network error: ${err_msg_map(msg)}" }); continue }
+                    mapdata.MapIoError.HttpStatus { status, msg } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Boundary HTTP $status: ${err_msg_map(msg)}" }); continue }
+                    mapdata.MapIoError.RateLimited { msg } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Nominatim busy: ${err_msg_map(msg)}" }); continue }
+                    mapdata.MapIoError.NotFound { .. } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "No place boundary found for '$query'." }); continue }
+                    mapdata.MapIoError.OfflineMiss { msg } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: err_msg_map(msg) }); continue }
+                    mapdata.MapIoError.CacheIo { msg } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: err_msg_map(msg) }); continue }
+                    mapdata.MapIoError.DecodeError { msg } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: err_msg_map(msg) }); continue }
+                    core.CoreError.MalformedJson { msg } => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: err_msg_map(msg) }); continue }
+                    _ => { let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Could not fetch region boundary." }); continue }
                 }
                 let picked: Option<core.GeoSearchResult> = .None
                 for h in res {
@@ -2386,35 +2393,23 @@ priv fn run_job_worker(
                     let fetched = try {
                         mapdata.fetch_osm_map(cfg.center, cfg.radius_m, mapdata.FetchOpts.default())?
                     } catch {
-                        mapdata.MapIoError.Network { msg } => {
-                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "Map network error: ${err_msg_map(msg)}" })
-                            continue
-                        }
-                        mapdata.MapIoError.RateLimited { msg } => {
-                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "Overpass busy: ${err_msg_map(msg)}" })
-                            continue
-                        }
-                        _ => {
-                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "Map fetch failed. Try a smaller radius or Build Offline Demo." })
-                            continue
-                        }
+                        mapdata.MapIoError.Network { msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, "Map network error: ${err_msg_map(msg)}")); continue }
+                        mapdata.MapIoError.HttpStatus { status, msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, "Overpass HTTP $status: ${err_msg_map(msg)}")); continue }
+                        mapdata.MapIoError.RateLimited { msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, "Overpass busy: ${err_msg_map(msg)}")); continue }
+                        mapdata.MapIoError.NotFound { msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, "Map data not found: ${err_msg_map(msg)}")); continue }
+                        mapdata.MapIoError.OfflineMiss { msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, err_msg_map(msg))); continue }
+                        mapdata.MapIoError.CacheIo { msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, err_msg_map(msg))); continue }
+                        mapdata.MapIoError.DecodeError { msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, err_msg_map(msg))); continue }
+                        core.CoreError.MalformedJson { msg } => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, "Invalid map response: ${err_msg_map(msg)}")); continue }
+                        _ => { let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, "Map fetch failed. Try a smaller radius or Demo.")); continue }
                     }
                     let (om, fc) = move fetched
                     from_cache = fc
                     .Some(move om)
                 }
                 let .Some(osm_map) = move map_opt else { continue }
-                if osm_map.is_empty() {
-                    let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "No buildings or roads found here. Try zooming out or another city." })
-                    continue
-                }
                 let tuned = cfg.clone()
                 let auto_note = ""
-                if auto_mode {
-                    let (tc, tsummary) = core.auto_tune_config_ex(cfg, osm_map, roads_customized)
-                    tuned = move tc
-                    auto_note = "Auto: $tsummary"
-                }
                 let extra_warn = ""
                 let need_dem = !use_demo && !is_coaster && (tuned.use_terrain || auto_mode)
                 let terrain_opt: Option<core.TerrainGrid> = if need_dem {
@@ -2431,9 +2426,27 @@ priv fn run_job_worker(
                 } else {
                     .None
                 }
-                if auto_mode && !use_demo && !is_coaster {
-                    if terrain_opt is .Some(tg) {
-                        let span_m = core.terrain_relief_span_m(tg, tuned.center, tuned.radius_m)
+                let span_m = if terrain_opt is .Some(tg) {
+                    core.terrain_relief_span_m(tg, tuned.center, tuned.radius_m)
+                } else {
+                    0.0
+                }
+                if osm_map.is_empty() {
+                    if span_m >= 15.0 {
+                        tuned.use_terrain = true
+                        tuned.max_height_mm = std.f64.max(tuned.max_height_mm, 18.0)
+                        auto_note = "Auto: ${core.fmt_fixed(span_m, 0u64)}m mountain relief (DEM terrain)"
+                    } else {
+                        let _ = tx.try_send(build_err_res(seq, label, cfg, osm_key, "No buildings, roads, or terrain relief found here. Try zooming out or another place."))
+                        continue
+                    }
+                } else {
+                    if auto_mode {
+                        let (tc, tsummary) = core.auto_tune_config_ex(tuned, osm_map, roads_customized)
+                        tuned = move tc
+                        auto_note = "Auto: $tsummary"
+                    }
+                    if auto_mode && !use_demo && !is_coaster && (terrain_opt is .Some(_)) {
                         if span_m >= 45.0 {
                             tuned.use_terrain = true
                             tuned.max_height_mm = std.f64.max(tuned.max_height_mm, 16.0)
@@ -2451,6 +2464,128 @@ priv fn run_job_worker(
                 let mesh = core.mesh_heightfield(hf)
                 let report = core.verify_mesh(mesh, tuned.profile)
                 let _ = tx.try_send(.BuildDone { seq, label, hf: .Some(move hf), mesh: move mesh, report: move report, plan: move plan, warnings: move warnings, osm_map: move osm_map, osm_key, terrain: move terrain_opt, used_terrain: tuned.use_terrain, auto_note, from_cache, err: "" })
+            }
+            .ExportStl { seq, out_path, mesh, plan, model_name } => {
+                let bytes = core.encode_binary_stl(mesh, "MapTo3D Studio $model_name")
+                let kb = bytes.len() / 1024u64
+                let ok_w = try {
+                    std.sys.Fs.write(out_path, bytes)?
+                    ""
+                } catch {
+                    e => "$e"
+                }
+                if ok_w.len() > 0u64 {
+                    let _ = tx.try_send(.ExportDone { seq, msg: "Save failed ($out_path): $ok_w" })
+                    continue
+                }
+                if plan is .Some(p) {
+                    let guide_path = "${out_path[0..out_path.len() - 4u64]}_swaps.txt"
+                    let saved_guide = try {
+                        std.sys.Fs.write(guide_path, std.bytes.of_str(p.format_guide()))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !saved_guide {
+                        let _ = tx.try_send(.ExportDone { seq, msg: "Saved $out_path ($kb KB) (swap guide write failed)." })
+                        continue
+                    }
+                }
+                let _ = tx.try_send(.ExportDone { seq, msg: "Saved $out_path ($kb KB) + filament swap guide." })
+            }
+            .Export3mf { seq, out_path, hf, plan, model_name, use_terrain } => {
+                let bytes = core.encode_3mf_multicolor_ex(hf, plan, model_name, use_terrain)
+                let kb = bytes.len() / 1024u64
+                let ok_w = try {
+                    std.sys.Fs.write(out_path, bytes)?
+                    ""
+                } catch {
+                    e => "$e"
+                }
+                if ok_w.len() > 0u64 {
+                    let _ = tx.try_send(.ExportDone { seq, msg: "Save failed ($out_path): $ok_w" })
+                    continue
+                }
+                let _ = tx.try_send(.ExportDone { seq, msg: "Saved $out_path ($kb KB) ready for Bambu Studio AMS." })
+            }
+            .ExportTileGrid { seq, stem, as_stl, map, terrain, cfg, model_name } => {
+                let elev_ov: Option<(f64, f64)> = if terrain is .Some(tg) {
+                    let mn: f64 = 1e9
+                    let mx: f64 = -1e9
+                    for ev in tg.elev_m {
+                        let ef = ev.to_f64()
+                        if ef < mn { mn = ef }
+                        if ef > mx { mx = ef }
+                    }
+                    if mx > mn { .Some((mn, mx)) } else { .None }
+                } else {
+                    .None
+                }
+                let tv: Option<view core.TerrainGrid> = if terrain is .Some(tg) { .Some(tg) } else { .None }
+                let total_kb: u64 = 0u64
+                let fail_msg = ""
+                let saved_guide = false
+                for row in 0u64..2u64 {
+                    if fail_msg.len() > 0u64 { break }
+                    for col in 0u64..2u64 {
+                        let (sc, sr) = core.tile_sub_center(cfg.center, cfg.radius_m, cfg.bearing_deg, row, col, 2u64)
+                        let tcfg = core.BuildConfig {
+                            center: sc
+                            radius_m: sr
+                            shape: .Rect
+                            show_frame: false
+                            title: ""
+                            terrain_elev_override: elev_ov
+                            ..cfg.clone()
+                        }
+                        let (hf, plan, _) = core.build_heightfield_with_terrain(map, tv, tcfg)
+                        let _ = core.sanitize_heightfield(mut hf, tcfg.profile)
+                        let tag = "r${row + 1u64}c${col + 1u64}"
+                        let tname = "$model_name R${row + 1u64}C${col + 1u64}"
+                        if as_stl {
+                            let mesh = core.mesh_heightfield(hf)
+                            let bytes = core.encode_binary_stl(mesh, "MapTo3D Studio $tname")
+                            let tpath = "${stem}_${tag}.stl"
+                            let ok_w = try {
+                                std.sys.Fs.write(tpath, bytes)?
+                                ""
+                            } catch {
+                                e => "$e"
+                            }
+                            if ok_w.len() > 0u64 {
+                                fail_msg = "Tile save failed ($tpath): $ok_w"
+                                break
+                            }
+                            total_kb = total_kb + (bytes.len() / 1024u64)
+                            if !saved_guide {
+                                let gp = "${stem}_swaps.txt"
+                                let _ = try { std.sys.Fs.write(gp, std.bytes.of_str(plan.format_guide()))?; true } catch { _ => false }
+                                saved_guide = true
+                            }
+                        } else {
+                            let bytes = core.encode_3mf_multicolor_ex(hf, plan, tname, tcfg.use_terrain)
+                            let tpath = "${stem}_${tag}.3mf"
+                            let ok_w = try {
+                                std.sys.Fs.write(tpath, bytes)?
+                                ""
+                            } catch {
+                                e => "$e"
+                            }
+                            if ok_w.len() > 0u64 {
+                                fail_msg = "Tile save failed ($tpath): $ok_w"
+                                break
+                            }
+                            total_kb = total_kb + (bytes.len() / 1024u64)
+                        }
+                    }
+                }
+                if fail_msg.len() > 0u64 {
+                    let _ = tx.try_send(.ExportDone { seq, msg: fail_msg })
+                } else if as_stl {
+                    let _ = tx.try_send(.ExportDone { seq, msg: "Saved 4 STL plates: ${stem}_r1c1..r2c2.stl ($total_kb KB total)." })
+                } else {
+                    let _ = tx.try_send(.ExportDone { seq, msg: "Saved 4 plates: ${stem}_r1c1..r2c2.3mf ($total_kb KB total)." })
+                }
             }
         }
     }
@@ -2552,7 +2687,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
             }
 
             let kind = scene.step_host_with(state, mut sh, |st, mut v| studio_draw(st, mut v))
-            let _ = sh.present(mut scene, kind, scene.wants_frame() || state.building || state.searching || state.tiles_loading)
+            let _ = sh.present(mut scene, kind, scene.wants_frame() || state.building || state.searching || state.tiles_loading || state.exporting)
             if scene.quit { break }
 
             let ev_slice = ev.items.slice_mut(0u64, 32u64)
@@ -2644,7 +2779,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                         } else {
                             "Fetching OpenStreetMap data & building $lbl..."
                         }
-                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: false, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, roads_customized: state.roads_customized, cached_osm: move cached, osm_key: key })
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: false, auto_mode: state.auto_mode, is_coaster: state.base_idx == 1u64, roads_customized: state.roads_customized, cached_osm: move cached, osm_key: key })
                         need_repaint = true
                     }
                 }
@@ -2652,26 +2787,87 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                     if !state.building {
                         state.build_seq = state.build_seq + 1u64
                         state.building = true
+                        state.radius_m = 460.0
                         let base_cfg = state.current_config()
-                        let cfg = core.BuildConfig { title: "DEMO CITY", ..base_cfg }
+                        let want_demo_title = state.base_idx == 0u64 && state.show_frame && (state.shape_idx == 0u64 || state.shape_idx == 1u64)
+                        let demo_title = if want_demo_title { "DEMO CITY" } else { "" }
+                        let cfg = core.BuildConfig { title: demo_title, radius_m: 460.0, ..base_cfg }
                         let lbl = "DEMO CITY"
                         state.status_is_err = false
                         state.status_msg = "Building offline demo city..."
-                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: true, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, roads_customized: state.roads_customized, cached_osm: .None, osm_key: "" })
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: true, auto_mode: state.auto_mode, is_coaster: state.base_idx == 1u64, roads_customized: state.roads_customized, cached_osm: .None, osm_key: "" })
                         need_repaint = true
                     }
                 }
                 .ExportStl => {
-                    export_stl_sync(mut state)
-                    need_repaint = true
+                    if !state.exporting {
+                        if !state.has_model {
+                            state.export_msg = "Build a 3D map first."
+                        } else if state.tile_grid == 2u64 {
+                            let raw = state.export_field.value.trim()
+                            let base_raw = if raw.len() > 0u64 { swap_ext(raw, "") } else { slugify_filename(state.model_name) }
+                            let stem = resolve_export_path(base_raw, state.home_dir, state.export_dir)
+                            let map = if state.cached_osm is .Some(m) { m.clone() } else { core.sample_demo_map(state.center) }
+                            let tg: Option<core.TerrainGrid> = if state.cached_terrain is .Some(t) { .Some(t.clone()) } else { .None }
+                            state.export_seq = state.export_seq + 1u64
+                            state.exporting = true
+                            state.export_msg = "Exporting 4 STL plates..."
+                            let _ = job_req_tx.try_send(.ExportTileGrid { seq: state.export_seq, stem, as_stl: true, map, terrain: move tg, cfg: state.current_config(), model_name: state.model_name.clone() })
+                        } else {
+                            let raw = state.export_field.value.trim()
+                            if raw.len() == 0u64 {
+                                state.export_msg = "Enter an output .stl filename."
+                            } else {
+                                let out_path = swap_ext(resolve_export_path(raw, state.home_dir, state.export_dir), ".stl")
+                                let plan_opt: Option<core.LayerSwapPlan> = if state.swap_plan is .Some(p) { .Some(p.clone()) } else { .None }
+                                state.export_seq = state.export_seq + 1u64
+                                state.exporting = true
+                                state.export_msg = "Exporting $out_path..."
+                                let _ = job_req_tx.try_send(.ExportStl { seq: state.export_seq, out_path, mesh: state.mesh.clone(), plan: move plan_opt, model_name: state.model_name.clone() })
+                            }
+                        }
+                        need_repaint = true
+                    }
                 }
                 .Export3mf => {
-                    export_3mf_sync(mut state)
-                    need_repaint = true
+                    if !state.exporting {
+                        if !state.has_model {
+                            state.export_msg = "Build a 3D map first."
+                        } else if state.export_field.value.trim().len() == 0u64 {
+                            state.export_msg = "Enter an output .3mf filename."
+                        } else if state.last_hf is .Some(hf_ref) {
+                            if state.swap_plan is .Some(plan_ref) {
+                                let out_path = swap_ext(resolve_export_path(state.export_field.value, state.home_dir, state.export_dir), ".3mf")
+                                state.export_seq = state.export_seq + 1u64
+                                state.exporting = true
+                                state.export_msg = "Exporting $out_path..."
+                                let _ = job_req_tx.try_send(.Export3mf { seq: state.export_seq, out_path, hf: hf_ref.clone(), plan: plan_ref.clone(), model_name: state.model_name.clone(), use_terrain: state.use_terrain })
+                            } else {
+                                state.export_msg = "Build a map (not an imported STL) to export multi-color .3MF."
+                            }
+                        } else {
+                            state.export_msg = "Build a map (not an imported STL) to export multi-color .3MF."
+                        }
+                        need_repaint = true
+                    }
                 }
                 .ExportTileGrid => {
-                    export_tile_grid_sync(mut state)
-                    need_repaint = true
+                    if !state.exporting {
+                        if !state.has_model {
+                            state.export_msg = "Build a 3D map first."
+                        } else {
+                            let raw = state.export_field.value.trim()
+                            let base_raw = if raw.len() > 0u64 { swap_ext(raw, "") } else { slugify_filename(state.model_name) }
+                            let stem = resolve_export_path(base_raw, state.home_dir, state.export_dir)
+                            let map = if state.cached_osm is .Some(m) { m.clone() } else { core.sample_demo_map(state.center) }
+                            let tg: Option<core.TerrainGrid> = if state.cached_terrain is .Some(t) { .Some(t.clone()) } else { .None }
+                            state.export_seq = state.export_seq + 1u64
+                            state.exporting = true
+                            state.export_msg = "Exporting 4 .3MF plates..."
+                            let _ = job_req_tx.try_send(.ExportTileGrid { seq: state.export_seq, stem, as_stl: false, map, terrain: move tg, cfg: state.current_config(), model_name: state.model_name.clone() })
+                        }
+                        need_repaint = true
+                    }
                 }
             }
 
@@ -2751,6 +2947,9 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                         if osm_key.len() > 0u64 && !osm_map.is_empty() {
                                             state.cached_osm = .Some(move osm_map)
                                             state.cached_osm_key = osm_key
+                                        } else {
+                                            state.cached_osm = .None
+                                            state.cached_osm_key = ""
                                         }
                                         state.cached_terrain = move terrain
                                         if state.auto_mode {
@@ -2767,6 +2966,13 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                         }
                                         if from_cache { state.status_msg.push(" (cached)") }
                                     }
+                                    need_repaint = true
+                                }
+                            }
+                            .ExportDone { seq, msg } => {
+                                if seq == state.export_seq {
+                                    state.exporting = false
+                                    state.export_msg = msg
                                     need_repaint = true
                                 }
                             }

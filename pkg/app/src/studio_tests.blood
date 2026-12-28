@@ -401,3 +401,61 @@ test "Simple Auto mode is default and toggles cleanly with Advanced" {
     studio_on_pure(mut empty_st, .SetUiMode(1u64))
     let _ = scene_def.step_with(empty_st, mut sh, ui.OutlineText {}, studio_draw)
 }
+
+test "export path resolution, coaster preset preservation, shape sync, and 2x2 mask guard" {
+    assert resolve_export_path("~/Desktop/map.3mf", "/Users/alex", "/Users/alex/Downloads") == "/Users/alex/Desktop/map.3mf"
+    assert resolve_export_path("shibuya.3mf", "/Users/alex", "/Users/alex/Downloads") == "/Users/alex/Downloads/shibuya.3mf"
+    assert resolve_export_path("/tmp/out.stl", "/Users/alex", "/Users/alex/Downloads") == "/tmp/out.stl"
+
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    // Coaster mode stays flat-topped and 98mm when jumping to a hilly preset (SF = index 2), and clears stale search text.
+    st.search_field.set("Paris")
+    studio_on_pure(mut st, .SetBaseType(1u64)) // Coaster
+    studio_on_pure(mut st, .ApplyPreset(2u64)) // SF
+    assert st.base_idx == 1u64
+    assert !st.use_terrain
+    assert !st.show_buildings
+    assert std.f32.abs(st.size_mm - 98.0) < 0.01
+    assert st.search_field.value == ""
+    assert st.active_mask is .None
+
+    // Switching Base to None syncs shape_idx from an active geometric Region Shape.
+    studio_on_pure(mut st, .SetBaseType(0u64)) // Plaque
+    studio_on_pure(mut st, .SetRegionShape(4u64)) // Hex inset
+    studio_on_pure(mut st, .SetBaseType(3u64)) // None
+    assert st.shape_idx == 3u64 // Hexagon
+
+    // Selecting a search hit with a boundary in 2x2 Art mode does not attach a hidden mask.
+    studio_on_pure(mut st, .SetBaseType(2u64)) // 2x2 Art
+    let center = core.GeoCoord.new(48.8589, 2.3469)
+    let ring: Vec<core.GeoCoord> = [
+        core.unproject_m(center, -3000.0, -3000.0),
+        core.unproject_m(center, 3000.0, -3000.0),
+        core.unproject_m(center, 3000.0, 3000.0),
+        core.unproject_m(center, -3000.0, 3000.0),
+        core.unproject_m(center, -3000.0, -3000.0),
+    ]
+    st.suggestions = [
+        core.GeoSearchResult {
+            display_name: "Paris, France"
+            short_name: "Paris"
+            coord: center
+            boundary: .Some(core.RegionBoundary { polygons: [ring], bbox: core.bbox_for_radius(center, 3000.0, 1.0) })
+        },
+    ]
+    st.show_suggestions = true
+    studio_on_pure(mut st, .PickSuggestion(0u64))
+    assert st.active_mask is .None
+    assert st.region_idx == 0u64
+    studio_on_pure(mut st, .SetShape(2u64))
+    assert st.shape_idx == 0u64 // forced Rect in 2x2 Art
+
+    // Simple mode renders build warnings and 2x2 Art renders cleanly without trapping.
+    let demo = core.sample_demo_map(st.center)
+    st.build_from_map(demo, "WARN TEST")
+    st.build_warnings = ["Sample warning message"]
+    studio_on_pure(mut st, .SetUiMode(0u64))
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<StudioMsg>(512u64, 1340.0, 860.0)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+}

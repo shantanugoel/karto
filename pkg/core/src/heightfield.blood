@@ -821,6 +821,8 @@ pub fn build_heightfield_with_terrain(
                     true,
                 )
             }
+        } else if !has_printable_glyphs(cfg.title) {
+            warnings.push("Title uses non-Latin characters not supported by the embossed font; use A-Z / 0-9.")
         } else {
             warnings.push("Title could not fit at printable stroke size; omitted.")
         }
@@ -858,8 +860,8 @@ pub fn build_heightfield_with_terrain(
 
     // Build 4-band (standard Bambu AMS) or 5-band LayerSwapPlan aligned to the quantized Z bands.
     let (c_water, c_land, c_park, _, c_bldg, c_frame) = cfg.theme.band_colors()
-    let peak_l = std.num.max<u16>(hf.max_layer(), label_l)
-    let bands: Vec<SwapBand> = if cfg.ams_4color {
+    let peak_l = std.num.max<u16>(hf.max_layer(), 1u16)
+    let raw_bands: Vec<SwapBand> = if cfg.ams_4color {
         [
             SwapBand {
                 name: "Water / Base"
@@ -937,6 +939,19 @@ pub fn build_heightfield_with_terrain(
                 rgb: c_bldg
             },
         ]
+    }
+    let bands: Vec<SwapBand> = []
+    for rb in raw_bands {
+        if rb.start_layer > peak_l { continue }
+        let end_l = std.num.min<u16>(rb.end_layer, peak_l)
+        bands.push(SwapBand {
+            name: rb.name.clone()
+            start_layer: rb.start_layer
+            end_layer: end_l
+            start_z_mm: rb.start_z_mm
+            end_z_mm: end_l.to_f64() * lh
+            rgb: rb.rgb
+        })
     }
     let plan = LayerSwapPlan {
         layer_height_mm: lh

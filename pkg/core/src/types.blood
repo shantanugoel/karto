@@ -386,13 +386,86 @@ pub struct RegionBoundary {
     pub bbox: GeoBBox
 }
 
+priv fn ring_bbox_and_area(ring: [GeoCoord]) -> (GeoBBox, f64) {
+    let s = ring[0].lat
+    let n = ring[0].lat
+    let w = ring[0].lon
+    let e = ring[0].lon
+    let area2: f64 = 0.0
+    for i in 0u64..ring.len() {
+        let p = ring[i]
+        if p.lat < s { s = p.lat }
+        if p.lat > n { n = p.lat }
+        if p.lon < w { w = p.lon }
+        if p.lon > e { e = p.lon }
+        let j = if i + 1u64 < ring.len() { i + 1u64 } else { 0u64 }
+        let q = ring[j]
+        area2 = area2 + (p.lon * q.lat - q.lon * p.lat)
+    }
+    let mid_lat = (s + n) * 0.5
+    let cos_lat = std.f64.max(0.1, std.f64.abs(std.f64.cos(mid_lat * DEG_TO_RAD)))
+    (GeoBBox { south: s, west: w, north: n, east: e }, std.f64.abs(area2) * 0.5 * cos_lat)
+}
+
+priv fn bbox_gap_deg(a: GeoBBox, b: GeoBBox) -> f64 {
+    let dlat = if b.south > a.north { b.south - a.north } else if a.south > b.north { a.south - b.north } else { 0.0 }
+    let dlon = if b.west > a.east { b.west - a.east } else if a.west > b.east { a.west - b.east } else { 0.0 }
+    std.f64.sqrt(dlat * dlat + dlon * dlon)
+}
+
+/// Computes the primary mainland bounding box, keeping large nearby rings (e.g. NYC boroughs)
+/// while excluding distant offshore islets or marine reserves (e.g. SF's Farallon Islands).
+pub fn RegionBoundary.primary_bbox(b: RegionBoundary) -> GeoBBox {
+    if b.polygons.len() <= 1u64 { return b.bbox }
+    let best_idx: u64 = 0u64
+    let best_area: f64 = -1.0
+    let bbs: Vec<GeoBBox> = []
+    let areas: Vec<f64> = []
+    for i in 0u64..b.polygons.len() {
+        if b.polygons[i].len() < 3u64 {
+            bbs.push(b.bbox)
+            areas.push(0.0)
+            continue
+        }
+        let (bb, ar) = ring_bbox_and_area(b.polygons[i].view_of())
+        bbs.push(bb)
+        areas.push(ar)
+        if ar > best_area {
+            best_area = ar
+            best_idx = i
+        }
+    }
+    if best_area <= 0.0 { return b.bbox }
+    let main_bb = bbs[best_idx]
+    let main_span = std.f64.max(main_bb.north - main_bb.south, main_bb.east - main_bb.west)
+    let max_gap = std.f64.min(std.f64.max(main_span * 0.25, 0.04), 0.12)
+    let acc_s = main_bb.south
+    let acc_w = main_bb.west
+    let acc_n = main_bb.north
+    let acc_e = main_bb.east
+    for i in 0u64..bbs.len() {
+        if i == best_idx { continue }
+        if areas[i] < best_area * 0.08 { continue }
+        let rb = bbs[i]
+        if bbox_gap_deg(main_bb, rb) <= max_gap {
+            if rb.south < acc_s { acc_s = rb.south }
+            if rb.west < acc_w { acc_w = rb.west }
+            if rb.north > acc_n { acc_n = rb.north }
+            if rb.east > acc_e { acc_e = rb.east }
+        }
+    }
+    GeoBBox { south: acc_s, west: acc_w, north: acc_n, east: acc_e }
+}
+
 pub fn RegionBoundary.bbox_center(b: RegionBoundary) -> GeoCoord {
-    GeoCoord.new((b.bbox.south + b.bbox.north) * 0.5, (b.bbox.west + b.bbox.east) * 0.5)
+    let pb = b.primary_bbox()
+    GeoCoord.new((pb.south + pb.north) * 0.5, (pb.west + pb.east) * 0.5)
 }
 
 pub fn RegionBoundary.suggested_radius_m(b: RegionBoundary, center: GeoCoord) -> f64 {
-    let (w, s) = project_m(center, GeoCoord.new(b.bbox.south, b.bbox.west))
-    let (e, n) = project_m(center, GeoCoord.new(b.bbox.north, b.bbox.east))
+    let pb = b.primary_bbox()
+    let (w, s) = project_m(center, GeoCoord.new(pb.south, pb.west))
+    let (e, n) = project_m(center, GeoCoord.new(pb.north, pb.east))
     let span = std.f64.max(std.f64.abs(e - w), std.f64.abs(n - s))
     std.f64.clamp(span * 0.5 * 1.12, 250.0, 25000.0)
 }
@@ -625,11 +698,12 @@ pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
 }
 
 priv fn extract_ascii_label(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let folded = fold_latin_ascii(s)
+    let buf = std.bytes.Bytes.with_capacity(folded.len())
     let alnum: u64 = 0u64
     let prev_space = true
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
+    for i in 0u64..folded.len() {
+        let b = folded.byte(i)
         if b == 44u8 { break } // stop at first comma
         let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
         let is_digit = b >= 48u8 && b <= 57u8

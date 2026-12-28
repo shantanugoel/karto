@@ -775,3 +775,80 @@ test "granular road tiers, geometric inset regions, and subtitle disable stay ma
     for k in hf_off.kinds { if k == lbl_k { lbl_off = lbl_off + 1u64 } }
     assert lbl_on > lbl_off
 }
+
+test "nominatim deduplication and mainland-focused primary_bbox ignore distant islets" {
+    let dup_json = "["
+    dup_json.push("{\"lat\":\"48.8589\",\"lon\":\"2.3469\",\"name\":\"Paris\",\"display_name\":\"Paris, France\"},")
+    dup_json.push("{\"lat\":\"48.8589\",\"lon\":\"2.3469\",\"name\":\"Paris\",\"display_name\":\"Paris, France\",\"geojson\":{\"type\":\"Polygon\",\"coordinates\":[[[2.25,48.82],[2.42,48.82],[2.42,48.90],[2.25,48.90],[2.25,48.82]]]}},")
+    dup_json.push("{\"lat\":\"33.6609\",\"lon\":\"-95.5555\",\"name\":\"Paris\",\"display_name\":\"Paris, Texas, USA\"}")
+    dup_json.push("]")
+    let hits = parse_nominatim_json(dup_json)?
+    assert hits.len() == 2u64
+    assert hits[0].boundary is .Some(_)
+    assert hits[1].display_name == "Paris, Texas, USA"
+
+    // Real-scale SF mainland vs offshore Farallon Marine Reserve (~70% area, 0.32 deg ocean gap).
+    let main_ring: Vec<GeoCoord> = [
+        GeoCoord.new(37.708, -122.616),
+        GeoCoord.new(37.708, -122.281),
+        GeoCoord.new(37.930, -122.281),
+        GeoCoord.new(37.930, -122.616),
+        GeoCoord.new(37.708, -122.616),
+    ]
+    let island_ring: Vec<GeoCoord> = [
+        GeoCoord.new(37.640, -123.174),
+        GeoCoord.new(37.640, -122.936),
+        GeoCoord.new(37.823, -122.936),
+        GeoCoord.new(37.823, -123.174),
+        GeoCoord.new(37.640, -123.174),
+    ]
+    let full_bb = GeoBBox { south: 37.640, west: -123.174, north: 37.930, east: -122.281 }
+    let rb = RegionBoundary { polygons: [island_ring, main_ring], bbox: full_bb }
+    let c = rb.bbox_center()
+    assert c.lon > -122.616 && c.lon < -122.281
+    let sr = rb.suggested_radius_m(c)
+    assert sr < 20000.0
+}
+
+test "UTF-8 Latin diacritic folding, non-Latin warning, pure DEM relief, and tight swap plan height" {
+    assert fold_latin_ascii("Montréal") == "Montreal"
+    assert fold_latin_ascii("Zürich") == "Zurich"
+    assert fold_latin_ascii("São Paulo") == "Sao Paulo"
+    assert fold_latin_ascii("Malmö") == "Malmo"
+    assert fold_latin_ascii("München") == "Munchen"
+    assert fold_latin_ascii("Kraków") == "Krakow"
+    assert ascii_title_fallback("Montréal", "Montreal, Canada") == "Montreal"
+    assert !has_printable_glyphs("東京")
+    assert has_printable_glyphs("Montréal")
+
+    let center = GeoCoord.new(35.3628, 138.7308)
+    let demo = sample_demo_map(center)
+    let jp_cfg = BuildConfig { center, size_mm: 96.0, cell_mm: 0.6, title: "東京", show_frame: true, ..BuildConfig {} }
+    let (_, _, jp_warns) = build_heightfield(demo, jp_cfg)
+    assert jp_warns.len() > 0u64
+    assert jp_warns[0].contains("non-Latin")
+
+    // Pure DEM-only mountain build (empty OsmMap + 120m elevation peak) stays manifold and passes DFM.
+    let (cwx, cwy) = latlon_to_world_px(center, 12u32)
+    let tx = std.f64.floor(cwx / 256.0).to_u32()
+    let ty = std.f64.floor(cwy / 256.0).to_u32()
+    let elev = Vec.filled<f32>(256u64 * 256u64, 0.0)
+    for y in 0u64..256u64 {
+        for x in 0u64..256u64 {
+            let dx = x.to_f32() - 128.0
+            let dy = y.to_f32() - 128.0
+            let r = std.f32.sqrt(dx * dx + dy * dy)
+            elev[y * 256u64 + x] = std.f32.max(0.0, 220.0 - r * 2.0)
+        }
+    }
+    let tg = TerrainGrid { zoom: 12u32, min_tx: tx, min_ty: ty, width_px: 256u64, height_px: 256u64, elev_m: move elev }
+    let m_cfg = BuildConfig { center, radius_m: 1200.0, size_mm: 84.0, cell_mm: 0.7, show_frame: false, title: "", use_terrain: true, ..BuildConfig {} }
+    let (mhf, mplan, _) = build_heightfield_with_terrain(OsmMap.empty(), .Some(tg), m_cfg)
+    let _ = sanitize_heightfield(mut mhf, m_cfg.profile)
+    let mrep = verify_mesh(mesh_heightfield(mhf), m_cfg.profile)
+    assert mrep.passed
+    assert mrep.watertight
+    assert mrep.overhang_tris == 0u64
+    // Without a title or frame, swap plan total_layers matches actual heightfield peak (no phantom title height).
+    assert mplan.total_layers == mhf.max_layer()
+}
