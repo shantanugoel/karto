@@ -679,7 +679,8 @@ pub fn terrain_relief_span_m(tg: TerrainGrid, center: GeoCoord, radius_m: f64) -
 
 /// Automatically tunes simplification, minor roads, and building relief for clean printing
 /// based on the selected area size and actual OpenStreetMap building density.
-pub fn auto_tune_config(cfg: BuildConfig, osm: OsmMap) -> (BuildConfig, str) {
+/// When `keep_roads` is true, explicit user road-tier selections are preserved.
+pub fn auto_tune_config_ex(cfg: BuildConfig, osm: OsmMap, keep_roads: bool) -> (BuildConfig, str) {
     let tuned = cfg.clone()
     let b_count = osm.buildings.len()
     let note_parts: Vec<str> = []
@@ -695,7 +696,7 @@ pub fn auto_tune_config(cfg: BuildConfig, osm: OsmMap) -> (BuildConfig, str) {
         note_parts.push("full detail")
     }
 
-    if cfg.radius_m > 2500.0 {
+    if !keep_roads && cfg.radius_m > 2500.0 {
         tuned.show_minor_roads = false
         tuned.road_local = false
         tuned.road_paths = false
@@ -720,6 +721,11 @@ pub fn auto_tune_config(cfg: BuildConfig, osm: OsmMap) -> (BuildConfig, str) {
         summary.push(note_parts[i])
     }
     (move tuned, summary)
+}
+
+/// Default auto-tuner allowing road-tier pruning on whole-city radii.
+pub fn auto_tune_config(cfg: BuildConfig, osm: OsmMap) -> (BuildConfig, str) {
+    auto_tune_config_ex(cfg, osm, false)
 }
 
 /// Estimated Bambu Lab X1C print metrics and slicer settings for a verified plaque.

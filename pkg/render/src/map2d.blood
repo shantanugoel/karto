@@ -226,13 +226,14 @@ priv fn draw_compass(mut fb: Framebuffer, bearing_deg: f64) {
     fb.draw_thick_line_2d(std.f32.round(cx).to_i64(), std.f32.round(cy).to_i64(), n_tip_x, n_tip_y, 244u8, 76u8, 64u8, 0.95)
     draw_filled_disc(mut fb, cx, cy, 2.5, 244u8, 246u8, 250u8, 0.95)
 
-    // Tiny crisp "N" glyph outside the north tip.
-    let ncx = std.f32.round(cx + nx * 26.5).to_i64()
-    let ncy = std.f32.round(cy + ny * 26.5).to_i64()
-    if ncx >= 4 && ncy >= 5 && ncx < fb.width.to_i64() - 4 && ncy < fb.height.to_i64() - 5 {
-        fb.draw_line_2d(ncx - 2, ncy + 3, ncx - 2, ncy - 3, 248u8, 128u8, 114u8, 0.95)
-        fb.draw_line_2d(ncx - 2, ncy - 3, ncx + 2, ncy + 3, 248u8, 128u8, 114u8, 0.95)
-        fb.draw_line_2d(ncx + 2, ncy + 3, ncx + 2, ncy - 3, 248u8, 128u8, 114u8, 0.95)
+    // Crisp "N" glyph with dark halo pill outside the north tip.
+    let ncx = std.f32.round(cx + nx * 27.5).to_i64()
+    let ncy = std.f32.round(cy + ny * 27.5).to_i64()
+    if ncx >= 6 && ncy >= 7 && ncx < fb.width.to_i64() - 6 && ncy < fb.height.to_i64() - 7 {
+        draw_filled_disc(mut fb, ncx.to_f32(), ncy.to_f32(), 6.0, 18u8, 22u8, 30u8, 0.90)
+        fb.draw_line_2d(ncx - 2, ncy + 3, ncx - 2, ncy - 3, 248u8, 128u8, 114u8, 0.98)
+        fb.draw_line_2d(ncx - 2, ncy - 3, ncx + 2, ncy + 3, 248u8, 128u8, 114u8, 0.98)
+        fb.draw_line_2d(ncx + 2, ncy + 3, ncx + 2, ncy - 3, 248u8, 128u8, 114u8, 0.98)
     }
 }
 

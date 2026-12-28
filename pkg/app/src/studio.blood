@@ -3,7 +3,8 @@ namespace app
 pub const DEFAULT_VP_W: f32 = 880.0
 pub const DEFAULT_VP_H: f32 = 640.0
 priv const SIDEBAR_W: f32 = 368.0
-priv const CHROME_H: f32 = 178.0
+priv const CHROME_H_MAP: f32 = 240.0
+priv const CHROME_H_3D: f32 = 186.0
 priv const MAX_RAM_TILES: u64 = 96u64
 priv const SEARCH_DEBOUNCE_NS: u64 = 320_000_000u64
 
@@ -60,6 +61,7 @@ pub enum StudioMsg {
     StepBearing(f32)
     ResetBearing
     SetRadius(f32)
+    SetRadiusSlider(f32)
     SetRadiusQuick(f32)
     SetShape(u64)
     SetSizeMm(f32)
@@ -130,6 +132,7 @@ pub enum JobReq {
         use_demo: bool
         auto_mode: bool
         is_coaster: bool
+        roads_customized: bool
         cached_osm: Option<core.OsmMap>
         osm_key: str
     }
@@ -176,6 +179,7 @@ pub struct StudioState {
     pub view3d_img: ui.ImageId = ui.ImageId.none()
     pub vp_w: f32 = DEFAULT_VP_W
     pub vp_h: f32 = DEFAULT_VP_H
+    pub vp_h_3d: f32 = DEFAULT_VP_H
     pub dpi: f32 = 1.0
     pub cache_dir: str = ""
     pub presets: Vec<LocationPreset> = []
@@ -218,6 +222,7 @@ pub struct StudioState {
     pub road_arterials: bool = true
     pub road_local: bool = true
     pub road_paths: bool = false
+    pub roads_customized: bool = false
     pub show_parks: bool = true
     pub show_water: bool = true
     pub use_terrain: bool = false
@@ -469,12 +474,17 @@ pub fn StudioState.fit_zoom_to_radius(mut s: StudioState) {
 
 pub fn StudioState.update_viewport_size(mut s: StudioState, win_w: f32, win_h: f32, dpi: f32) -> bool {
     let next_w = std.f32.clamp(win_w - SIDEBAR_W - 44.0, 420.0, 2200.0)
-    let next_h = std.f32.clamp(win_h - CHROME_H, 320.0, 1500.0)
+    let next_h = std.f32.clamp(win_h - CHROME_H_MAP, 280.0, 1460.0)
+    let next_h3 = std.f32.clamp(win_h - CHROME_H_3D, 320.0, 1500.0)
     let next_dpi = std.f32.clamp(dpi, 1.0, 2.0)
-    let changed = std.f32.abs(next_w - s.vp_w) >= 2.0 || std.f32.abs(next_h - s.vp_h) >= 2.0 || std.f32.abs(next_dpi - s.dpi) >= 0.05
+    let changed = std.f32.abs(next_w - s.vp_w) >= 2.0
+        || std.f32.abs(next_h - s.vp_h) >= 2.0
+        || std.f32.abs(next_h3 - s.vp_h_3d) >= 2.0
+        || std.f32.abs(next_dpi - s.dpi) >= 0.05
     if changed {
         s.vp_w = next_w
         s.vp_h = next_h
+        s.vp_h_3d = next_h3
         s.dpi = next_dpi
         s.map_dirty = true
         if s.has_model { s.view3d_dirty = true }
@@ -515,7 +525,11 @@ pub fn StudioState.apply_built_model(
     s.view3d_dirty = true
     let slug = slugify_filename(name)
     let sz_i = std.f32.round(s.size_mm).to_u64()
-    s.export_field.set("${slug}_${sz_i}mm.3mf")
+    if s.tile_grid == 2u64 {
+        s.export_field.set("${slug}_${sz_i}mm_2x2.3mf")
+    } else {
+        s.export_field.set("${slug}_${sz_i}mm.3mf")
+    }
     s.export_msg = ""
 }
 
@@ -608,7 +622,7 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
     if s.view3d_dirty {
         let eff_dpi = std.f32.max(s.dpi, 2.0)
         let full_w = std.num.clamp<u64>(std.f32.round(s.vp_w * eff_dpi).to_u64(), 640u64, 2048u64)
-        let full_h = std.num.clamp<u64>(std.f32.round(s.vp_h * eff_dpi).to_u64(), 480u64, 1440u64)
+        let full_h = std.num.clamp<u64>(std.f32.round(s.vp_h_3d * eff_dpi).to_u64(), 480u64, 1440u64)
         let w = if fast_3d { std.num.max<u64>(320u64, full_w / 2u64) } else { full_w }
         let h = if fast_3d { std.num.max<u64>(240u64, full_h / 2u64) } else { full_h }
         let lh = s.current_profile().layer_height_mm.to_f32()
@@ -674,10 +688,32 @@ priv fn select_suggestion(mut s: StudioState, idx: u64) {
     s.pending_io = .FetchTiles
 }
 
+priv fn resolve_boundary_query(s: StudioState) -> str {
+    let bq = s.boundary_query.trim()
+    if bq.len() > 0u64 { return bq.clone() }
+    let sq = s.search_field.value.trim()
+    if sq.len() > 0u64 { return sq.clone() }
+    let tq = s.title_field.value.trim()
+    if tq.len() > 0u64 { return tq.clone() }
+    ""
+}
+
+priv fn radius_to_slider(r: f32) -> f32 {
+    let c = std.f32.clamp(r, 100.0, 25000.0).to_f64()
+    (std.f64.ln(c / 100.0) / std.f64.ln(250.0) * 100.0).to_f32()
+}
+
+priv fn slider_to_radius(t: f32) -> f32 {
+    let u = std.f32.clamp(t, 0.0, 100.0).to_f64() / 100.0
+    let r = 100.0 * std.f64.pow(250.0, u)
+    std.f32.clamp(std.f64.round(r / 10.0).to_f32() * 10.0, 100.0, 25000.0)
+}
+
 /// Pure update function (zero I/O effects; testable headlessly under `ui.FakeShell`).
 pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
     match move msg {
         .SetTab(i) => {
+            s.show_suggestions = false
             s.tab = if i == 1u64 { .Preview3d } else { .SelectArea }
             if s.tab is .Preview3d && s.has_model { s.view3d_dirty = true }
             if s.tab is .SelectArea { s.map_dirty = true }
@@ -758,6 +794,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.size_mm = sz
         }
         .SetBaseType(idx) => {
+            s.show_suggestions = false
             s.base_idx = idx
             match idx {
                 0u64 => {
@@ -837,12 +874,19 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.map_dirty = true
         }
         .SetRegionShape(idx) => {
+            s.show_suggestions = false
             s.region_idx = idx
             s.draft_mask_pts.clear()
             if idx == 0u64 {
                 s.active_mask = .None
+                if s.base_idx == 3u64 {
+                    s.base_idx = 0u64
+                    s.product_idx = 0u64
+                    s.status_msg = "Switched Base to Plaque so map fills the full board."
+                } else {
+                    s.status_msg = "Region fills the entire base board."
+                }
                 s.status_is_err = false
-                s.status_msg = "Region fills the entire base board."
             } else if idx <= 5u64 {
                 s.active_mask = .None
                 if s.base_idx == 3u64 {
@@ -859,8 +903,16 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.active_mask = .Some(move upd)
                     s.status_msg = "Region boundary mounted (${om.label()})."
                 } else {
-                    s.pending_io = .FetchBoundary
-                    s.status_msg = "Fetching region boundary for '${s.boundary_query}'..."
+                    let rq = resolve_boundary_query(s)
+                    if rq.len() > 0u64 {
+                        s.boundary_query = rq.clone()
+                        s.pending_io = .FetchBoundary
+                        s.status_msg = "Fetching region boundary for '$rq'..."
+                    } else {
+                        s.region_idx = 7u64
+                        s.map_tool_idx = 2u64
+                        s.status_msg = "No place selected yet. Click points on the map to draw a region."
+                    }
                 }
                 s.status_is_err = false
             } else {
@@ -978,10 +1030,15 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 s.boundary_query = p.boundary_query.clone()
                 s.use_terrain = p.use_terrain
                 s.theme_idx = p.theme_idx
-                if s.product_idx == 3u64 && p.boundary_query.len() > 0u64 {
+                s.draft_mask_pts.clear()
+                if (s.product_idx == 3u64 || s.region_idx == 6u64) && p.boundary_query.len() > 0u64 {
                     s.active_mask = .None
                     s.pending_io = .FetchBoundary
                 } else {
+                    if s.active_mask is .Some(_) {
+                        s.active_mask = .None
+                        s.region_idx = 0u64
+                    }
                     s.product_idx = if p.use_terrain { 2u64 } else { 0u64 }
                 }
                 s.show_suggestions = false
@@ -997,6 +1054,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             }
         }
         .ZoomIn => {
+            s.show_suggestions = false
             let next_z = std.f64.clamp(std.f64.round((s.zoom_f + 0.1) * 10.0) / 10.0, 6.0, 18.0)
             let dz = next_z - s.zoom_f
             if std.f64.abs(dz) > 1e-5 {
@@ -1010,6 +1068,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.map_dirty = true
         }
         .ZoomOut => {
+            s.show_suggestions = false
             let next_z = std.f64.clamp(std.f64.round((s.zoom_f - 0.1) * 10.0) / 10.0, 6.0, 18.0)
             let dz = next_z - s.zoom_f
             if std.f64.abs(dz) > 1e-5 {
@@ -1023,6 +1082,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.map_dirty = true
         }
         .FitZoom => {
+            s.show_suggestions = false
             s.fit_zoom_to_radius()
             s.map_dirty = true
             s.pending_io = .FetchTiles
@@ -1076,6 +1136,8 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .SetMapTool(i) => {
             s.map_tool_idx = i
             if i == 2u64 {
+                s.region_idx = 7u64
+                s.outer_mode_idx = if s.base_idx == 3u64 { 2u64 } else { 3u64 }
                 s.status_is_err = false
                 s.status_msg = "Click points on the map to draw a mask polygon. Click the first dot or Finish to close."
             } else if i == 3u64 {
@@ -1116,6 +1178,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                         outer_mode: outer_mode_from_idx(s.outer_mode_idx)
                     })
                     s.draft_mask_pts.clear()
+                    s.region_idx = 7u64
                     s.map_tool_idx = 0u64
                     s.map_dirty = true
                     s.status_is_err = false
@@ -1153,9 +1216,18 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.status_msg = "Mask cleared."
         }
         .FetchCurrentBoundary => {
-            s.pending_io = .FetchBoundary
-            s.status_is_err = false
-            s.status_msg = "Fetching boundary polygon for '${s.boundary_query}'..."
+            let rq = resolve_boundary_query(s)
+            if rq.len() > 0u64 {
+                s.boundary_query = rq.clone()
+                s.pending_io = .FetchBoundary
+                s.status_is_err = false
+                s.status_msg = "Fetching boundary polygon for '$rq'..."
+            } else {
+                s.region_idx = 7u64
+                s.map_tool_idx = 2u64
+                s.status_is_err = false
+                s.status_msg = "No place selected yet. Click points on the map to draw your region."
+            }
         }
         .StartDrawCutout => {
             s.active_mask = .None
@@ -1235,6 +1307,10 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.radius_m = std.f32.clamp(r, 100.0, 25000.0)
             s.map_dirty = true
         }
+        .SetRadiusSlider(t) => {
+            s.radius_m = slider_to_radius(t)
+            s.map_dirty = true
+        }
         .SetRadiusQuick(r) => {
             s.radius_m = std.f32.clamp(r, 100.0, 25000.0)
             if !s.lock_area { s.fit_zoom_to_radius() }
@@ -1247,22 +1323,26 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .SetSimplify(i) => { s.simplify_idx = i }
         .ToggleBuildings => { s.show_buildings = !s.show_buildings }
         .ToggleRoads => {
+            s.roads_customized = true
             s.show_roads = !s.show_roads
             s.road_highways = s.show_roads
             s.road_arterials = s.show_roads
             s.road_local = s.show_roads
         }
         .ToggleMinorRoads => {
+            s.roads_customized = true
             s.show_minor_roads = !s.show_minor_roads
             s.road_local = s.show_minor_roads
         }
-        .ToggleRoadHighways => { s.road_highways = !s.road_highways }
-        .ToggleRoadArterials => { s.road_arterials = !s.road_arterials }
+        .ToggleRoadHighways => { s.roads_customized = true; s.road_highways = !s.road_highways }
+        .ToggleRoadArterials => { s.roads_customized = true; s.road_arterials = !s.road_arterials }
         .ToggleRoadLocal => {
+            s.roads_customized = true
             s.road_local = !s.road_local
             s.show_minor_roads = s.road_local || s.road_paths
         }
         .ToggleRoadPaths => {
+            s.roads_customized = true
             s.road_paths = !s.road_paths
             s.show_minor_roads = s.road_local || s.road_paths
         }
@@ -1519,9 +1599,9 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
         let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if exceeds { ui.Color.from_rgb(0xfbbf24u32, 1.0) } else { t.muted }) })
         v.row("map_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
             let hint_txt = if exceeds {
-                "Crop extends past viewport! Click Fit or zoom out to preview full outline."
+                "Crop extends past viewport! Click Fit or zoom out."
             } else {
-                "Drag to pan (Rotate tool or Shift-drag to rotate)  |  Scroll to zoom  |  Orange outline = 3D crop"
+                "Drag: pan | Shift-drag: rotate | Scroll: zoom | Orange=base, Cyan=region"
             }
             v.text("hint", hint_txt, hint_st)
             v.space()
@@ -1584,7 +1664,15 @@ priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
     })
 
     if s.base_idx != 2u64 {
-        let r_meta = if s.base_idx == 3u64 { "Free cutout" } else { "Mounted on base" }
+        let r_meta = if s.base_idx == 3u64 {
+            "Free cutout"
+        } else if s.region_idx == 0u64 {
+            "Full board"
+        } else if s.region_idx <= 5u64 {
+            "Inset on base"
+        } else {
+            "Custom boundary"
+        }
         compact_card(mut v, "reg_card", "2. Region Shape", r_meta, false, |mut v| {
             let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
             let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
@@ -1593,7 +1681,7 @@ priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
             let r2_idx = if s.region_idx >= 4u64 && s.region_idx <= 7u64 { s.region_idx - 4u64 } else { 99u64 }
             ui.kit.segments(mut v, "reg_r2", r2, r2_idx, 330.0, .Dark, |i| .SetRegionShape(i + 4u64))
 
-            if s.region_idx == 6u64 || s.region_idx == 7u64 || (s.active_mask is .Some(_)) {
+            if s.region_idx == 6u64 || s.region_idx == 7u64 || (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 {
                 if s.active_mask is .Some(m) {
                     v.row("cmask_ok", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                         ui.kit.badge(mut v, "mbd", "SHAPE", .Ok, .Dark)
@@ -1668,9 +1756,11 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
     let scale_n = std.f64.round((diam_m * 1000.0) / std.f64.max(10.0, s.size_mm.to_f64())).to_u64()
 
     compact_card(mut v, "style_card", "Base & Region", if s.tile_grid == 2u64 { "400mm mural" } else { "Board + Inset" }, true, |mut v| {
+        v.text("bl", "Base", lbl_st)
         let bases: [str; 4] = ["Plaque", "Coaster", "2x2 Art", "None"]
         ui.kit.segments(mut v, "btype", bases, s.base_idx, 330.0, .Dark, |i| .SetBaseType(i))
         if s.base_idx != 2u64 {
+            v.text("rl", "Region", lbl_st)
             let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
             let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
             ui.kit.segments(mut v, "areg1", r1, r1_idx, 330.0, .Dark, |i| .SetRegionShape(i))
@@ -1695,7 +1785,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "r12k", "12k", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(12000.0))
             ui.kit.button(mut v, "r25k", "25k", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(25000.0))
         })
-        ui.kit.slider(mut v, "rad", "Radius", s.radius_m, ui.kit.SliderSpec { min: 100.0, max: 25000.0, step: 100.0, width: 330.0 }, .Dark, |val| .SetRadius(val))
+        ui.kit.slider(mut v, "rad", "Radius", radius_to_slider(s.radius_m), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 0.5, width: 326.0 }, .Dark, |val| .SetRadiusSlider(val))
 
         v.row("rot_h", ui.Box { h: .Hug, gap: 2.0, align: .Center }, |mut v| {
             v.text("l", "Rot ${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)} deg", lbl_st)
@@ -1717,7 +1807,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
                     v.space()
                     v.text("v", "${core.fmt_fixed(s.size_mm.to_f64(), 0u64)} mm", val_st)
                 })
-                ui.kit.slider(mut v, "sz", "Size", s.size_mm, ui.kit.SliderSpec { min: 60.0, max: 240.0, step: 5.0, width: 222.0 }, .Dark, |val| .SetSizeMm(val))
+                ui.kit.slider(mut v, "sz", "Size", s.size_mm, ui.kit.SliderSpec { min: 60.0, max: 240.0, step: 5.0, width: 186.0 }, .Dark, |val| .SetSizeMm(val))
             })
             ui.kit.switch(mut v, "fr_on", "Frame", s.show_frame, .ToggleFrame, .Dark)
         })
@@ -1801,7 +1891,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         ui.kit.segments(mut v, "theme", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
 
         v.row("adv_lbl_h", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            v.text("tl", "Nameplate (Rect/Round)", lbl_st)
+            v.text("tl", "Nameplate", lbl_st)
             v.space()
             ui.kit.switch(mut v, "co_sw", "Subtitle", s.show_coords, .ToggleCoords, .Dark)
         })
@@ -1833,7 +1923,7 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             let v3_tools: [str; 2] = ["Orbit", "Pan"]
             ui.kit.segments(mut v, "v3_tool", v3_tools, s.v3_tool_idx, 100.0, .Dark, |i| .SetV3Tool(i))
             let lights: [str; 3] = ["Studio", "Gold", "Noir"]
-            ui.kit.segments(mut v, "light", lights, s.light_idx, 144.0, .Dark, |i| .SetLightPreset(i))
+            ui.kit.segments(mut v, "light", lights, s.light_idx, 180.0, .Dark, |i| .SetLightPreset(i))
             v.space()
             let modes: [str; 4] = ["Color", "Clay", "Elev", "DFM"]
             ui.kit.segments(mut v, "mode", modes, s.shading_idx, 208.0, .Dark, |i| .SetShadingMode(i))
@@ -1846,9 +1936,9 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             border: .Some(t.border)
             clip_children: true
         })
-        v.col("v3_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
+        v.col("v3_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h_3d }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
             if !s.view3d_img.is_none() && s.has_model {
-                v.image("v3_img", ui.Size { w: s.vp_w, h: s.vp_h }, s.view3d_img)
+                v.image("v3_img", ui.Size { w: s.vp_w, h: s.vp_h_3d }, s.view3d_img)
             } else {
                 v.text("empty", "No 3D model built yet. Select a region and click Build 3D Map.", ui.StyleId.none())
             }
@@ -1869,7 +1959,7 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
 
         let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
         v.row("v3_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            v.text("hint", "Drag to orbit (Pan tool or Shift/Right-drag to pan)  |  Scroll to zoom  |  Cmd+1/2/3/0 views", hint_st)
+            v.text("hint", "Drag: orbit | Shift/Right-drag: pan | Scroll: zoom | Cmd+1/2/3/0", hint_st)
             v.space()
             if s.report is .Some(r) {
                 v.text("dim", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_y().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_z().to_f64(), 1u64)} mm  (${r.tri_count} tris)", hint_st)
@@ -1878,7 +1968,19 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
     })
 }
 
+priv fn draw_empty_preview_card(mut v: ui.View<StudioMsg>) {
+    ui.kit.callout(mut v, "empty_c", .Info, "No 3D model yet", "Go back to Select Region to pick a place, or build the built-in Demo City.", .Dark)
+    v.row("empty_ctas", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        ui.kit.button(mut v, "eb_map", "<- Back to Map", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .SetTab(0u64))
+        ui.kit.button(mut v, "eb_demo", "Try Demo City", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .BuildDemoMap)
+    })
+}
+
 priv fn draw_preview_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if !s.has_model {
+        draw_empty_preview_card(mut v)
+        return
+    }
     let t = ui.Theme.dark()
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
@@ -1933,6 +2035,10 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         draw_preview_sidebar_simple(s, mut v)
         return
     }
+    if !s.has_model {
+        draw_empty_preview_card(mut v)
+        return
+    }
     let t = ui.Theme.dark()
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
@@ -1972,12 +2078,12 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
     let z_mm = s.slice_layer.to_f64() * lh
     compact_card(mut v, "slice_card", "Layer Inspector", "L${s.slice_layer}/${s.total_layers} (${core.fmt_fixed(z_mm, 1u64)}mm)", false, |mut v| {
         v.row("sl_top", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            ui.kit.switch(mut v, "sl_on", "Z-Cut", s.slice_enabled, .ToggleSlice, .Dark)
+            ui.kit.button(mut v, "sl_on", "Z-Cut", ui.kit.ButtonStyle { kind: if s.slice_enabled { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleSlice)
             ui.kit.button(mut v, "dn", "-1", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSliceLayer(-1))
             ui.kit.button(mut v, "up", "+1", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSliceLayer(1))
             v.space()
             ui.kit.button(mut v, "col_m", if s.semantic_colors { "AMS" } else { "Z-Swap" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ToggleSemanticColors)
-            ui.kit.switch(mut v, "wf", "Wire", s.show_wireframe, .ToggleWireframe, .Dark)
+            ui.kit.button(mut v, "wf", "Wire", ui.kit.ButtonStyle { kind: if s.show_wireframe { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleWireframe)
         })
         let max_l = std.f32.max(2.0, s.total_layers.to_f32())
         ui.kit.slider(mut v, "sl", "Layer", s.slice_layer.to_f32(), ui.kit.SliderSpec { min: 1.0, max: max_l, step: 1.0, width: 318.0 }, .Dark, |val| .SetSliceLayer(val))
@@ -2022,8 +2128,8 @@ priv fn draw_preview_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
         let btn_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
         studio_text_field(mut v, "out_path", "Output filename (.3mf / .stl)", s.export_field.clone(), .Export, move submit_msg, |move c| .ExportEdit(move c))
         v.row("exp_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "save3mf", primary_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, move btn_msg)
-            ui.kit.button(mut v, "save", "STL", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .ExportStl)
+            ui.kit.button(mut v, "save3mf", primary_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: !s.has_model }, .Dark, move btn_msg)
+            ui.kit.button(mut v, "save", "STL", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: !s.has_model }, .Dark, .ExportStl)
         })
         if s.export_msg.len() > 0u64 {
             ui.kit.callout(mut v, "exp_msg", if s.export_msg.starts_with("Saved") { .Ok } else { .Warn }, "", s.export_msg, .Dark)
@@ -2152,6 +2258,18 @@ priv fn export_tile_grid_sync(mut s: StudioState) needs { std.sys.Fs } {
         core.sample_demo_map(s.center)
     }
     let base_cfg = s.current_config()
+    let elev_ov: Option<(f64, f64)> = if s.cached_terrain is .Some(tg) {
+        let mn: f64 = 1e9
+        let mx: f64 = -1e9
+        for ev in tg.elev_m {
+            let ef = ev.to_f64()
+            if ef < mn { mn = ef }
+            if ef > mx { mx = ef }
+        }
+        if mx > mn { .Some((mn, mx)) } else { .None }
+    } else {
+        .None
+    }
     let tv: Option<view core.TerrainGrid> = if s.cached_terrain is .Some(tg) { .Some(tg) } else { .None }
     let total_kb: u64 = 0u64
     for row in 0u64..2u64 {
@@ -2163,6 +2281,7 @@ priv fn export_tile_grid_sync(mut s: StudioState) needs { std.sys.Fs } {
                 shape: .Rect
                 show_frame: false
                 title: ""
+                terrain_elev_override: elev_ov
                 ..base_cfg.clone()
             }
             let (hf, plan, _) = core.build_heightfield_with_terrain(map, tv, tcfg)
@@ -2256,7 +2375,7 @@ priv fn run_job_worker(
                 }
                 let _ = tx.try_send(.BoundaryResult { seq, query, hit: move picked, err: "" })
             }
-            .Build { seq, cfg, label, use_demo, auto_mode, is_coaster, cached_osm, osm_key } => {
+            .Build { seq, cfg, label, use_demo, auto_mode, is_coaster, roads_customized, cached_osm, osm_key } => {
                 let from_cache = false
                 let map_opt: Option<core.OsmMap> = if use_demo {
                     .Some(core.sample_demo_map(cfg.center))
@@ -2292,7 +2411,7 @@ priv fn run_job_worker(
                 let tuned = cfg.clone()
                 let auto_note = ""
                 if auto_mode {
-                    let (tc, tsummary) = core.auto_tune_config(cfg, osm_map)
+                    let (tc, tsummary) = core.auto_tune_config_ex(cfg, osm_map, roads_customized)
                     tuned = move tc
                     auto_note = "Auto: $tsummary"
                 }
@@ -2388,6 +2507,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
     let sc_dpi = sh.ui_scale()
     let init_dpi = std.f32.clamp(std.f32.max(px_dpi, sc_dpi), 1.0, 2.0)
     let _ = state.update_viewport_size(1340.0, 860.0, init_dpi)
+    state.fit_zoom_to_radius()
 
     let mw = std.f32.round(state.vp_w).to_u64()
     let mh = std.f32.round(state.vp_h).to_u64()
@@ -2524,7 +2644,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                         } else {
                             "Fetching OpenStreetMap data & building $lbl..."
                         }
-                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: false, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, cached_osm: move cached, osm_key: key })
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: false, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, roads_customized: state.roads_customized, cached_osm: move cached, osm_key: key })
                         need_repaint = true
                     }
                 }
@@ -2532,11 +2652,12 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                     if !state.building {
                         state.build_seq = state.build_seq + 1u64
                         state.building = true
-                        let cfg = state.current_config()
-                        let lbl = if state.title_field.value.trim().len() > 0u64 { state.title_field.value.clone() } else { "DEMO CITY" }
+                        let base_cfg = state.current_config()
+                        let cfg = core.BuildConfig { title: "DEMO CITY", ..base_cfg }
+                        let lbl = "DEMO CITY"
                         state.status_is_err = false
                         state.status_msg = "Building offline demo city..."
-                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: true, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, cached_osm: .None, osm_key: "" })
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: true, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, roads_customized: state.roads_customized, cached_osm: .None, osm_key: "" })
                         need_repaint = true
                     }
                 }

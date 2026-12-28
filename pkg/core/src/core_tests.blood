@@ -684,6 +684,12 @@ test "auto mode tunes density, detects terrain relief, and falls back non-Latin 
     assert !t_city.show_minor_roads
     assert note_city.contains("strong cleanup")
 
+    // keep_roads = true preserves explicit user road-tier choices on whole-city radii.
+    let (t_keep, _) = auto_tune_config_ex(city_cfg, map, true)
+    assert t_keep.simplify is .Strong
+    assert t_keep.road_local
+    assert t_keep.show_minor_roads
+
     let (cwx, cwy) = latlon_to_world_px(center, 12u32)
     let tx = std.f64.floor(cwx / 256.0).to_u32()
     let ty = std.f64.floor(cwy / 256.0).to_u32()

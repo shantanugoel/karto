@@ -377,4 +377,27 @@ test "Simple Auto mode is default and toggles cleanly with Advanced" {
     let scene_def = ui.Scene.open<StudioMsg>(512u64, 1340.0, 860.0)
     let _ = st.update_viewport_size(1340.0, 860.0, 2.0)
     let _ = scene_def.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    // Base=None + Region=Fill switches Base back to Plaque automatically.
+    studio_on_pure(mut st, .SetBaseType(3u64))
+    assert st.base_idx == 3u64
+    studio_on_pure(mut st, .SetRegionShape(0u64))
+    assert st.base_idx == 0u64
+    assert st.region_idx == 0u64
+
+    // Map Mask tool syncs region_idx = 7 (Draw), and ApplyPreset clears stale masks.
+    studio_on_pure(mut st, .SetMapTool(2u64))
+    assert st.region_idx == 7u64
+    st.active_mask = .Some(core.AreaMask { name: "OLD", polygons: [], exclude: false, outer_mode: .Mounted })
+    studio_on_pure(mut st, .ApplyPreset(1u64))
+    assert st.active_mask is .None
+    assert st.region_idx == 0u64
+
+    // Empty Tab 2 draws cleanly before first build.
+    let empty_st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    studio_on_pure(mut empty_st, .SetTab(1u64))
+    assert !empty_st.has_model
+    let _ = scene_def.step_with(empty_st, mut sh, ui.OutlineText {}, studio_draw)
+    studio_on_pure(mut empty_st, .SetUiMode(1u64))
+    let _ = scene_def.step_with(empty_st, mut sh, ui.OutlineText {}, studio_draw)
 }
