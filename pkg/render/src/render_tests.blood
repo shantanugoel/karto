@@ -190,3 +190,43 @@ test "antialias pass runs cleanly on 3D mesh" {
     let aa = render_mesh_3d(160u64, 120u64, mesh, .Some(report), .Some(plan), cam, Render3dOpts { antialias: true, ..Render3dOpts {} })
     assert raw.rgba != aa.rgba
 }
+
+test "baked lighting casts shadows and preset/semantic render modes differ visibly" {
+    let center = core.GeoCoord.new(35.6595, 139.7005)
+    let map = core.sample_demo_map(center)
+    let cfg = core.BuildConfig { center, radius_m: 400.0, size_mm: 80.0, cell_mm: 0.8, title: "LIT", ..core.BuildConfig {} }
+    let (hf, plan, _) = core.build_heightfield(map, cfg)
+    let _ = core.sanitize_heightfield(mut hf, cfg.profile)
+    let mesh = core.mesh_heightfield(hf)
+    let report = core.verify_mesh(mesh, cfg.profile)
+    let cam = OrbitCamera.fit_bounds(mesh.bounds())
+
+    let lf_studio = bake_light_field(hf, .Studio)
+    let lf_golden = bake_light_field(hf, .Golden)
+    let any_ao_shadow = false
+    for v in lf_studio.ao {
+        assert v >= 0.0 && v <= 1.0
+        if v < 0.95 { any_ao_shadow = true }
+    }
+    assert any_ao_shadow
+    let any_sun_shadow = false
+    for v in lf_golden.sun {
+        assert v >= 0.0 && v <= 1.0
+        if v < 0.5 { any_sun_shadow = true }
+    }
+    assert any_sun_shadow
+
+    let img_studio = render_mesh_3d_ex(160u64, 120u64, mesh, .Some(hf), .Some(lf_studio), .Some(report), .Some(plan), cam, Render3dOpts { light_preset: .Studio, semantic_colors: true, ..Render3dOpts {} })
+    let img_golden = render_mesh_3d_ex(160u64, 120u64, mesh, .Some(hf), .Some(lf_golden), .Some(report), .Some(plan), cam, Render3dOpts { light_preset: .Golden, semantic_colors: true, ..Render3dOpts {} })
+    let img_zswap = render_mesh_3d_ex(160u64, 120u64, mesh, .Some(hf), .Some(lf_studio), .Some(report), .Some(plan), cam, Render3dOpts { light_preset: .Studio, semantic_colors: false, ..Render3dOpts {} })
+    assert img_studio.rgba != img_golden.rgba
+    assert img_studio.rgba != img_zswap.rgba
+}
+
+test "map overlay renders landmark pin and 2x2 grid dividers cleanly" {
+    let center = core.GeoCoord.new(35.6595, 139.7005)
+    let base = render_map_viewport_f(240u64, 180u64, center, 15.0, 350.0, 0.0, .Rect, [], MapOverlay {})
+    let ov = MapOverlay { marker_pin: .Some(core.unproject_m(center, 120.0, 80.0)), tile_grid: 2u64, ..MapOverlay {} }
+    let with_ov = render_map_viewport_f(240u64, 180u64, center, 15.0, 350.0, 0.0, .Rect, [], ov)
+    assert base.rgba != with_ov.rgba
+}

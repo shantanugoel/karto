@@ -22,6 +22,8 @@ pub fn ShadingMode.label(m: ShadingMode) -> str {
 @derive(Copy, Eq, Show)
 pub struct Render3dOpts {
     pub mode: ShadingMode = .Filament
+    pub semantic_colors: bool = true
+    pub light_preset: LightPreset = .Studio
     pub slice_enabled: bool = false
     pub slice_z_mm: f32 = 999.0
     pub layer_height_mm: f32 = 0.2
@@ -163,11 +165,22 @@ priv fn apply_fxaa_lite(mut fb: Framebuffer) {
     }
 }
 
-/// Renders `mesh` with software Z-buffering, layer-cut Z clipping, shading modes, and DFM overlays.
-pub fn render_mesh_3d(
+priv fn sample_kind_at(hf: core.Heightfield, wx: f32, wy: f32) -> core.FeatureKind {
+    if hf.width == 0u64 || hf.height == 0u64 { return .Land }
+    let cell = std.f32.max(0.05, hf.cell_mm.to_f32())
+    let xi = std.num.clamp<i64>(std.f32.floor(wx / cell).to_i64(), 0, hf.width.to_i64() - 1).to_u64()
+    let yi = std.num.clamp<i64>(std.f32.floor(wy / cell).to_i64(), 0, hf.height.to_i64() - 1).to_u64()
+    core.FeatureKind.from_u8(hf.kinds[yi * hf.width + xi])
+}
+
+/// Renders `mesh` with software Z-buffering, baked AO + cast sun shadows, semantic feature colors,
+/// layer-cut Z clipping, shading modes, and DFM overlays.
+pub fn render_mesh_3d_ex(
     width: u64,
     height: u64,
     mesh: core.Mesh,
+    hf: Option<view core.Heightfield>,
+    light: Option<view LightField>,
     report: Option<view core.DfmReport>,
     swaps: Option<view core.LayerSwapPlan>,
     cam: OrbitCamera,
@@ -177,16 +190,14 @@ pub fn render_mesh_3d(
     if width == 0u64 || height == 0u64 {
         return fb
     }
-    // Subtle vertical studio gradient backdrop so silhouettes separate cleanly at HiDPI.
-    let base_r = opts.bg_r.to_f32()
-    let base_g = opts.bg_g.to_f32()
-    let base_b = opts.bg_b.to_f32()
+    let lp = light_params(opts.light_preset)
+    // Studio gradient backdrop tuned to the active lighting preset.
     let h_denom = std.f32.max(1.0, (height - 1u64).to_f32())
     for y in 0u64..height {
         let t = y.to_f32() / h_denom
-        let rr = std.f32.clamp(base_r + t * 14.0 - 4.0, 0.0, 255.0).to_u8()
-        let gg = std.f32.clamp(base_g + t * 16.0 - 4.0, 0.0, 255.0).to_u8()
-        let bb = std.f32.clamp(base_b + t * 22.0 - 4.0, 0.0, 255.0).to_u8()
+        let rr = std.f32.clamp(lp.bg_top.0 + (lp.bg_bot.0 - lp.bg_top.0) * t, 0.0, 255.0).to_u8()
+        let gg = std.f32.clamp(lp.bg_top.1 + (lp.bg_bot.1 - lp.bg_top.1) * t, 0.0, 255.0).to_u8()
+        let bb = std.f32.clamp(lp.bg_top.2 + (lp.bg_bot.2 - lp.bg_top.2) * t, 0.0, 255.0).to_u8()
         let row = y * width
         for x in 0u64..width {
             let p = (row + x) * 4u64
@@ -221,14 +232,15 @@ pub fn render_mesh_3d(
         proj_ok[i] = ok
     }
 
-    // Two directional lights + hemisphere ambient for crisp architectural separation.
-    let l1 = math.Vec3.new(0.58, -0.38, 0.72).normalize_or_zero()
-    let l2 = math.Vec3.new(-0.66, 0.54, 0.44).normalize_or_zero()
+    let l1 = lp.l1
+    let l2 = lp.l2
     let eye = cam.eye()
 
     let max_x_i = width.to_i64() - 1
     let max_y_i = height.to_i64() - 1
     let cut_band = std.f32.max(opts.layer_height_mm * 1.15, 0.18)
+    let use_light = light is .Some(_)
+    let cell_bias: f32 = if hf is .Some(h) { h.cell_mm.to_f32() * 0.25 } else { 0.1 }
 
     if opts.slice_enabled {
         // Draw subtle cyan cutting-plane frame around the plaque at slice_z_mm.
@@ -264,10 +276,10 @@ pub fn render_mesh_3d(
         let n = math.Vec3.new(nf.x, nf.y, nf.z)
 
         // Backface cull in world space when not slicing.
+        let cx = (v0.x + v1.x + v2.x) * 0.3333333
+        let cy = (v0.y + v1.y + v2.y) * 0.3333333
+        let cz = (v0.z + v1.z + v2.z) * 0.3333333
         if !opts.slice_enabled {
-            let cx = (v0.x + v1.x + v2.x) * 0.3333333
-            let cy = (v0.y + v1.y + v2.y) * 0.3333333
-            let cz = (v0.z + v1.z + v2.z) * 0.3333333
             let to_eye = math.Vec3.new(eye.x - cx, eye.y - cy, eye.z - cz)
             if n.dot(to_eye) <= 0.0 { continue }
         }
@@ -292,27 +304,44 @@ pub fn render_mesh_3d(
             false
         }
 
-        // Shade strength from normal (use abs(dot) so sliced interior walls stay readable).
+        // Shade factors from normal (use abs(dot) so sliced interior walls stay readable).
         let d1 = std.f32.max(0.0, if opts.slice_enabled { std.f32.abs(n.dot(l1)) } else { n.dot(l1) })
         let d2 = std.f32.max(0.0, if opts.slice_enabled { std.f32.abs(n.dot(l2)) } else { n.dot(l2) })
-        let hemi = 0.24 + 0.14 * (n.z * 0.5 + 0.5)
-        let shade = std.f32.clamp(hemi + d1 * 0.62 + d2 * 0.28, 0.22, 1.15)
+        let hemi = 0.25 + 0.14 * (n.z * 0.5 + 0.5)
 
-        // Precompute constant face color once per triangle when not slicing or elevation-shaded.
-        let flat_ok = !opts.slice_enabled && !(opts.mode is .Elevation) && !(opts.mode is .Filament)
+        // Precompute semantic filament color once per triangle when in AMS semantic mode.
+        let use_semantic_tri = (opts.mode is .Filament) && opts.semantic_colors && (hf is .Some(_)) && (swaps is .Some(_))
+        let sem_rgb = core.Rgb.new(212u8, 206u8, 194u8)
+        if use_semantic_tri {
+            if hf is .Some(h) {
+                if swaps is .Some(plan) {
+                    let sx = cx - n.x * cell_bias
+                    let sy = cy - n.y * cell_bias
+                    let kind = sample_kind_at(h, sx, sy)
+                    sem_rgb = plan.color_for_kind(kind)
+                }
+            }
+        }
+
+        // Fast per-triangle color path when no per-pixel light/elevation/Z-swap lookup is needed.
+        let flat_ok = !use_light && !opts.slice_enabled && !(opts.mode is .Elevation) && !((opts.mode is .Filament) && !use_semantic_tri)
         let flat_r: u8 = 0u8
         let flat_g: u8 = 0u8
         let flat_b: u8 = 0u8
         if flat_ok {
+            let sr = std.f32.clamp((hemi + d2 * 0.24) * lp.fill_tint.0 + d1 * lp.key_strength * lp.key_tint.0, 0.18, 1.24)
+            let sg = std.f32.clamp((hemi + d2 * 0.24) * lp.fill_tint.1 + d1 * lp.key_strength * lp.key_tint.1, 0.18, 1.24)
+            let sb = std.f32.clamp((hemi + d2 * 0.24) * lp.fill_tint.2 + d1 * lp.key_strength * lp.key_tint.2, 0.18, 1.24)
             let (fr, fg, fb_c) = match opts.mode {
-                .Clay => (224.0f32 * shade, 216.0f32 * shade, 204.0f32 * shade)
+                .Filament => (sem_rgb.r.to_f32() * sr, sem_rgb.g.to_f32() * sg, sem_rgb.b.to_f32() * sb)
+                .Clay => (224.0f32 * sr, 216.0f32 * sg, 204.0f32 * sb)
                 .DfmIssues => if is_overhang {
-                    let os = std.f32.max(shade, 0.78)
+                    let os = std.f32.max(sr, 0.78)
                     (244.0f32 * os, 58.0f32 * os, 58.0f32 * os)
                 } else {
-                    (138.0f32 * shade, 146.0f32 * shade, 158.0f32 * shade)
+                    (138.0f32 * sr, 146.0f32 * sg, 158.0f32 * sb)
                 }
-                _ => (200.0f32 * shade, 200.0f32 * shade, 200.0f32 * shade)
+                _ => (200.0f32 * sr, 200.0f32 * sg, 200.0f32 * sb)
             }
             flat_r = std.f32.clamp(fr, 0.0, 255.0).to_u8()
             flat_g = std.f32.clamp(fg, 0.0, 255.0).to_u8()
@@ -335,14 +364,23 @@ pub fn render_mesh_3d(
         let row_w0 = edge_fn(x1, y1, x2, y2, start_fx, start_fy) * inv_area
         let row_w1 = edge_fn(x2, y2, x0, y0, start_fx, start_fy) * inv_area
         let dz_dx = dw0_dx * z0 + dw1_dx * z1 - (dw0_dx + dw1_dx) * z2
+        let dwx_dx = dw0_dx * v0.x + dw1_dx * v1.x - (dw0_dx + dw1_dx) * v2.x
+        let dwy_dx = dw0_dx * v0.y + dw1_dx * v1.y - (dw0_dx + dw1_dx) * v2.y
         let dwz_dx = dw0_dx * v0.z + dw1_dx * v1.z - (dw0_dx + dw1_dx) * v2.z
+
+        // Slight outward normal nudge avoids self-shadowing on vertical facades.
+        let bias_x = n.x * cell_bias * 0.45
+        let bias_y = n.y * cell_bias * 0.45
 
         for py in min_y..=max_y {
             let row = py.to_u64() * width
             let w0 = row_w0
             let w1 = row_w1
-            let pz = w0 * z0 + w1 * z1 + (1.0 - w0 - w1) * z2
-            let wz = w0 * v0.z + w1 * v1.z + (1.0 - w0 - w1) * v2.z
+            let w2 = 1.0 - w0 - w1
+            let pz = w0 * z0 + w1 * z1 + w2 * z2
+            let wx = w0 * v0.x + w1 * v1.x + w2 * v2.x
+            let wy = w0 * v0.y + w1 * v1.y + w2 * v2.y
+            let wz = w0 * v0.z + w1 * v1.z + w2 * v2.z
             for px in min_x..=max_x {
                 if w0 >= 0.0 && w1 >= 0.0 && (w0 + w1) <= 1.0 {
                     let idx = row + px.to_u64()
@@ -355,29 +393,42 @@ pub fn render_mesh_3d(
                             fb.rgba[p + 2u64] = flat_b
                             fb.rgba[p + 3u64] = 255u8
                         } else {
+                            let (ao_v, sun_v): (f32, f32) = if light is .Some(lf) {
+                                lf.sample(wx + bias_x, wy + bias_y)
+                            } else {
+                                (1.0f32, 1.0f32)
+                            }
+                            let key_w = d1 * lp.key_strength * (0.28 + 0.72 * sun_v)
+                            let amb_w = (hemi + d2 * 0.22) * ao_v
+                            let sr = std.f32.clamp(amb_w * lp.fill_tint.0 + key_w * lp.key_tint.0, 0.16, 1.25)
+                            let sg = std.f32.clamp(amb_w * lp.fill_tint.1 + key_w * lp.key_tint.1, 0.16, 1.25)
+                            let sb = std.f32.clamp(amb_w * lp.fill_tint.2 + key_w * lp.key_tint.2, 0.16, 1.25)
+
                             let (br, bg, bb) = if opts.slice_enabled && wz >= opts.slice_z_mm - cut_band {
                                 (56.0f32, 224.0f32, 255.0f32)
                             } else {
                                 match opts.mode {
                                     .Filament => {
-                                        let rgb = if swaps is .Some(plan) {
+                                        let rgb = if use_semantic_tri {
+                                            sem_rgb
+                                        } else if swaps is .Some(plan) {
                                             plan.color_at_z(wz.to_f64())
                                         } else {
                                             core.Rgb.new(212u8, 206u8, 194u8)
                                         }
-                                        (rgb.r.to_f32() * shade, rgb.g.to_f32() * shade, rgb.b.to_f32() * shade)
+                                        (rgb.r.to_f32() * sr, rgb.g.to_f32() * sg, rgb.b.to_f32() * sb)
                                     }
-                                    .Clay => (224.0f32 * shade, 216.0f32 * shade, 204.0f32 * shade)
+                                    .Clay => (224.0f32 * sr, 216.0f32 * sg, 204.0f32 * sb)
                                     .Elevation => {
                                         let (er, eg, eb) = elevation_color((wz - bounds.min_z) / z_span)
-                                        (er * shade, eg * shade, eb * shade)
+                                        (er * sr, eg * sg, eb * sb)
                                     }
                                     .DfmIssues => {
                                         if is_overhang {
-                                            let os = std.f32.max(shade, 0.78)
+                                            let os = std.f32.max(sr, 0.78)
                                             (244.0f32 * os, 58.0f32 * os, 58.0f32 * os)
                                         } else {
-                                            (138.0f32 * shade, 146.0f32 * shade, 158.0f32 * shade)
+                                            (138.0f32 * sr, 146.0f32 * sg, 158.0f32 * sb)
                                         }
                                     }
                                 }
@@ -392,6 +443,8 @@ pub fn render_mesh_3d(
                 w0 = w0 + dw0_dx
                 w1 = w1 + dw1_dx
                 pz = pz + dz_dx
+                wx = wx + dwx_dx
+                wy = wy + dwy_dx
                 wz = wz + dwz_dx
             }
             row_w0 = row_w0 + dw0_dy
@@ -419,4 +472,17 @@ pub fn render_mesh_3d(
     }
 
     fb
+}
+
+/// Renders `mesh` with software Z-buffering, layer-cut Z clipping, shading modes, and DFM overlays.
+pub fn render_mesh_3d(
+    width: u64,
+    height: u64,
+    mesh: core.Mesh,
+    report: Option<view core.DfmReport>,
+    swaps: Option<view core.LayerSwapPlan>,
+    cam: OrbitCamera,
+    opts: Render3dOpts,
+) -> Framebuffer {
+    render_mesh_3d_ex(width, height, mesh, .None, .None, report, swaps, cam, opts)
 }

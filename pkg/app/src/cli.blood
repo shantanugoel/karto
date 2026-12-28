@@ -26,10 +26,18 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  --layer-height MM   Layer height in mm (default: 0.2)\n")
     msg.push("  --building-scale X  Building height multiplier (default: 1.0)\n")
     msg.push("  --title TEXT        Embossed plaque title label\n")
+    msg.push("  --subtitle TEXT     Custom embossed subtitle (default: auto coordinates)\n")
+    msg.push("  --pin LAT,LON       Drop an embossed 3D landmark beacon pin\n")
+    msg.push("  --coaster           Coaster preset (98 mm circle, flat-topped, no buildings)\n")
+    msg.push("  --tiles N           Export N x N seamless plates (use 2 for 2x2 wall mural)\n")
+    msg.push("  --auto              Auto-detect hills vs flat & tune detail for Bambu X1C\n")
     msg.push("  --theme T           arch | terra | carto | nordic | topo | mono (default: carto)\n")
-    msg.push("  --3mf FILE.3mf      Also export Bambu Studio / AMS multi-color .3MF\n")
+    msg.push("  --3mf FILE.3mf      Also export compressed Bambu Studio / AMS multi-color .3MF\n")
     msg.push("  --terrain           Add real topographic DEM hill relief (Terrarium tiles)\n")
     msg.push("  --terrain-exag X    Terrain vertical exaggeration (default: 1.8)\n")
+    msg.push("  --terrain-step N    Terraced contour step in layers (default: 3)\n")
+    msg.push("  --light L           Preview lighting: studio | golden | noir (default: studio)\n")
+    msg.push("  --z-swap            Preview single-extruder Z-band colors instead of AMS\n")
     msg.push("  --5color            Use 5-band swaps (separate green Parks slot)\n")
     msg.push("  --no-coords         Omit coordinates subtitle on nameplate banner\n")
     msg.push("  --no-bevel          Disable 45-degree chamfered outer frame bezel\n")
@@ -180,6 +188,34 @@ priv fn run_preview(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
+priv fn parse_pin_arg(raw: str) -> Option<core.GeoCoord> {
+    let parts = raw.split(",")
+    if parts.len() != 2u64 { return .None }
+    let lat = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
+    let lon = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
+    if !std.f64.is_finite(lat) || !std.f64.is_finite(lon) { return .None }
+    .Some(core.GeoCoord.new(lat, lon))
+}
+
+priv fn parse_light_preset(raw: str) -> render.LightPreset {
+    let low = raw.trim()
+    if low == "golden" || low == "Golden" || low == "sunset" {
+        .Golden
+    } else if low == "noir" || low == "Noir" || low == "dramatic" {
+        .Noir
+    } else {
+        .Studio
+    }
+}
+
+priv fn strip_ext(path: str) -> str {
+    if path.ends_with(".stl") || path.ends_with(".3mf") {
+        path[0..path.len() - 4u64].clone()
+    } else {
+        path.clone()
+    }
+}
+
 priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
     let place = ""
     let has_lat = false
@@ -201,11 +237,20 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
     let lh: f64 = 0.2
     let b_scale: f64 = 1.0
     let title = ""
+    let subtitle = ""
+    let marker_pin: Option<core.GeoCoord> = .None
+    let coaster_mode = false
+    let auto_mode = false
+    let tile_grid: u64 = 1u64
+    let max_height_mm: f64 = 14.0
     let theme = core.ColorTheme.ClassicCarto
     let out_path = "map.stl"
     let threemf_path = ""
     let use_terrain = false
     let terrain_exag: f64 = 1.8
+    let terrain_step: u16 = 3u16
+    let light_preset = render.LightPreset.Studio
+    let semantic_colors = true
     let ams_4color = true
     let show_coords = true
     let bevel_frame = true
@@ -259,6 +304,20 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             if flag_val(args, i) is .Some(v) { b_scale = parse_f64_flag(v, "--building-scale") catch { _ => b_scale }; i = i + 2u64 } else { i = i + 1u64 }
         } else if a == "--title" {
             if flag_val(args, i) is .Some(v) { title = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--subtitle" {
+            if flag_val(args, i) is .Some(v) { subtitle = move v; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--pin" {
+            if flag_val(args, i) is .Some(v) { marker_pin = parse_pin_arg(v); i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--coaster" {
+            coaster_mode = true; i = i + 1u64
+        } else if a == "--auto" {
+            auto_mode = true; i = i + 1u64
+        } else if a == "--tiles" {
+            if flag_val(args, i) is .Some(v) {
+                let tn = std.num.parse_u64(v.trim()) catch { _ => 1u64 }
+                tile_grid = if tn >= 2u64 { 2u64 } else { 1u64 }
+                i = i + 2u64
+            } else { i = i + 1u64 }
         } else if a == "--theme" {
             if flag_val(args, i) is .Some(v) { theme = core.ColorTheme.from_name(v) ?? theme; i = i + 2u64 } else { i = i + 1u64 }
         } else if a == "--out" {
@@ -269,6 +328,16 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             use_terrain = true; i = i + 1u64
         } else if a == "--terrain-exag" {
             if flag_val(args, i) is .Some(v) { terrain_exag = parse_f64_flag(v, "--terrain-exag") catch { _ => terrain_exag }; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--terrain-step" {
+            if flag_val(args, i) is .Some(v) {
+                let st = std.num.parse_u64(v.trim()) catch { _ => 3u64 }
+                terrain_step = std.num.clamp<u64>(st, 1u64, 12u64).to_u16()
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if a == "--light" {
+            if flag_val(args, i) is .Some(v) { light_preset = parse_light_preset(v); i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--z-swap" {
+            semantic_colors = false; i = i + 1u64
         } else if a == "--5color" {
             ams_4color = false; i = i + 1u64
         } else if a == "--no-coords" {
@@ -326,7 +395,12 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
                     _ => { std.sys.Stdio.eprintln("error: geocoding '$place' failed"); return 1u8 }
                 }
                 center = hits[0].coord
-                if title.len() == 0u64 { label = hits[0].short_name.clone() }
+                if title.len() == 0u64 {
+                    label = core.ascii_title_fallback(hits[0].short_name, place)
+                    if show_frame && !coaster_mode && tile_grid == 1u64 {
+                        title = label.clone()
+                    }
+                }
                 if use_boundary {
                     if hits[0].boundary is .Some(b) {
                         center = b.bbox_center()
@@ -364,6 +438,15 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             move osm
         }
 
+        if coaster_mode {
+            shape = .Circle
+            size_mm = 98.0
+            show_frame = true
+            show_buildings = false
+            max_height_mm = 4.6
+            use_terrain = false
+        }
+
         let prof = core.PrinterProfile.for_nozzle(nozzle, lh)
         let cfg = core.BuildConfig {
             center
@@ -374,6 +457,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             show_frame
             bevel_frame
             building_scale: b_scale
+            max_height_mm
             bearing_deg
             simplify
             show_buildings
@@ -382,30 +466,115 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             show_coords
             use_terrain
             terrain_exaggeration: terrain_exag
+            terrain_step_layers: terrain_step
+            subtitle
+            marker_pin
             mask: move active_mask
             title
             profile: prof
             theme
             ..core.BuildConfig {}
         }
+        if auto_mode {
+            let (tuned, note) = core.auto_tune_config(cfg, map)
+            cfg = move tuned
+            std.sys.Stdio.eprintln("Auto mode: $note")
+        }
         cfg.validate() catch { e => {
             std.sys.Stdio.eprintln("error: invalid config: $e")
             return 2u8
         } }
-        let terrain_opt: Option<core.TerrainGrid> = if use_terrain && !use_demo {
+        let need_dem = !use_demo && !coaster_mode && (use_terrain || auto_mode)
+        let terrain_opt: Option<core.TerrainGrid> = if need_dem {
             try {
                 let tg = mapdata.fetch_terrain_grid(center, radius_m, opts)?
                 Option.Some(move tg)
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("warning: DEM terrain fetch failed ($e); using flat terrain")
+                    if use_terrain {
+                        std.sys.Stdio.eprintln("warning: DEM terrain fetch failed ($e); using flat terrain")
+                    }
                     Option.None
                 }
             }
         } else {
             .None
         }
+        if auto_mode && !use_demo && !coaster_mode {
+            if terrain_opt is .Some(tg) {
+                let span_m = core.terrain_relief_span_m(tg, center, radius_m)
+                if span_m >= 45.0 {
+                    use_terrain = true
+                    cfg.use_terrain = true
+                    cfg.max_height_mm = std.f64.max(cfg.max_height_mm, 16.0)
+                    std.sys.Stdio.eprintln("Auto mode: ${core.fmt_fixed(span_m, 0u64)}m hills detected -> terraced terrain + semantic AMS")
+                } else {
+                    use_terrain = false
+                    cfg.use_terrain = false
+                    std.sys.Stdio.eprintln("Auto mode: flat city (${core.fmt_fixed(span_m, 0u64)}m relief) -> crisp plaque (3 AMS swaps)")
+                }
+            }
+        }
+        let elev_ov: Option<(f64, f64)> = if tile_grid == 2u64 {
+            if terrain_opt is .Some(tg) {
+                let mn: f64 = 1e9
+                let mx: f64 = -1e9
+                for ev in tg.elev_m {
+                    let ef = ev.to_f64()
+                    if ef < mn { mn = ef }
+                    if ef > mx { mx = ef }
+                }
+                if mx > mn { .Some((mn, mx)) } else { .None }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
         let tv: Option<view core.TerrainGrid> = if terrain_opt is .Some(t) { .Some(t) } else { .None }
+
+        if tile_grid == 2u64 {
+            let stl_stem = strip_ext(out_path)
+            let mf_stem = if threemf_path.len() > 0u64 { strip_ext(threemf_path) } else { "" }
+            let all_ok = true
+            for row in 0u64..2u64 {
+                for col in 0u64..2u64 {
+                    let (sc, sr) = core.tile_sub_center(center, radius_m, bearing_deg, row, col, 2u64)
+                    let tcfg = core.BuildConfig {
+                        center: sc
+                        radius_m: sr
+                        shape: .Rect
+                        show_frame: false
+                        title: ""
+                        terrain_elev_override: elev_ov
+                        ..cfg.clone()
+                    }
+                    let (thf, tplan, _) = core.build_heightfield_with_terrain(map, tv, tcfg)
+                    let _ = core.sanitize_heightfield(mut thf, prof)
+                    let tmesh = core.mesh_heightfield(thf)
+                    let trep = core.verify_mesh(tmesh, prof)
+                    if !trep.passed { all_ok = false }
+                    let tag = "r${row + 1u64}c${col + 1u64}"
+                    let tp = "${stl_stem}_${tag}.stl"
+                    let tstl = core.encode_binary_stl(tmesh, "MapTo3D $label $tag")
+                    std.sys.Fs.write(tp, tstl) catch { e => {
+                        std.sys.Stdio.eprintln("error: could not write $tp: $e")
+                        return 1u8
+                    } }
+                    std.sys.Stdio.eprintln("Tile $tag: $tp (${tstl.len() / 1024u64} KB, ${trep.tri_count} tris, DFM ${if trep.passed { "PASS" } else { "FAIL" }})")
+                    if mf_stem.len() > 0u64 {
+                        let mp = "${mf_stem}_${tag}.3mf"
+                        let tmf = core.encode_3mf_multicolor_ex(thf, tplan, "$label $tag", use_terrain)
+                        std.sys.Fs.write(mp, tmf) catch { e => {
+                            std.sys.Stdio.eprintln("warning: could not write $mp: $e")
+                        } }
+                        std.sys.Stdio.eprintln("  3MF: $mp (${tmf.len() / 1024u64} KB)")
+                    }
+                }
+            }
+            return if all_ok { 0u8 } else { 1u8 }
+        }
+
         let (hf, plan, warnings) = core.build_heightfield_with_terrain(map, tv, cfg)
         let stats = core.sanitize_heightfield(mut hf, prof)
         let mesh = core.mesh_heightfield(hf)
@@ -418,7 +587,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             return 1u8
         } }
         if threemf_path.len() > 0u64 {
-            let mf_bytes = core.encode_3mf_multicolor(hf, plan, label)
+            let mf_bytes = core.encode_3mf_multicolor_ex(hf, plan, label, use_terrain)
             let mf_kb = mf_bytes.len() / 1024u64
             std.sys.Fs.write(threemf_path, mf_bytes) catch { e => {
                 std.sys.Stdio.eprintln("warning: could not write 3MF $threemf_path: $e")
@@ -436,7 +605,13 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
 
         if preview_path.len() > 0u64 {
             let cam = render.OrbitCamera.fit_bounds(mesh.bounds())
-            let fb = render.render_mesh_3d(960u64, 720u64, mesh, .Some(report), .Some(plan), cam, render.Render3dOpts {})
+            let lf = render.bake_light_field(hf, light_preset)
+            let popts = render.Render3dOpts {
+                light_preset
+                semantic_colors
+                ..render.Render3dOpts {}
+            }
+            let fb = render.render_mesh_3d_ex(1280u64, 960u64, mesh, .Some(hf), .Some(lf), .Some(report), .Some(plan), cam, popts)
             std.sys.Fs.write(preview_path, render.encode_ppm(fb)) catch { e =>
                 std.sys.Stdio.eprintln("warning: failed to write preview $preview_path: $e")
             }

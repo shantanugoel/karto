@@ -254,3 +254,91 @@ test "slugify_filename creates clean STL stems" {
     assert slugify_filename("Shibuya, Tokyo!") == "shibuya_tokyo"
     assert slugify_filename("   ") == "map_plaque"
 }
+
+test "suggestions drawer renders long multi-byte UTF-8 names without trapping" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    let scene = ui.Scene.open<StudioMsg>(512u64, 1340.0, 860.0)
+    let sh = ui.FakeShell {}
+    st.suggestions = [
+        core.GeoSearchResult {
+            display_name: "渋谷区, 東京都, 日本, 〒150-0002 Shibuya City, Tokyo, Japan, East Asia, Earth"
+            short_name: "渋谷区"
+            coord: core.GeoCoord.new(35.6595, 139.7005)
+        },
+        core.GeoSearchResult {
+            display_name: "ಬೆಂಗಳೂರು, ಕರ್ನಾಟಕ, ಭಾರತ, Bengaluru Urban District, Karnataka, 560001, India"
+            short_name: "ಬೆಂಗಳೂರು"
+            coord: core.GeoCoord.new(12.9716, 77.5946)
+        },
+    ]
+    st.show_suggestions = true
+    st.suggestion_idx = 0
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+    assert st.suggestions.len() == 2u64
+    assert core.truncate_utf8(st.suggestions[0].display_name, 74u64).len() <= 74u64
+    assert core.truncate_utf8(st.suggestions[1].display_name, 74u64).len() <= 74u64
+}
+
+test "product styles, landmark pin, lighting presets, and semantic toggle work" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    let scene = ui.Scene.open<StudioMsg>(512u64, 1340.0, 860.0)
+    let sh = ui.FakeShell {}
+
+    studio_on_pure(mut st, .ApplyProductStyle(1u64)) // Coaster
+    assert st.shape_idx == 2u64
+    assert !st.show_buildings
+    assert std.f32.abs(st.size_mm - 98.0) < 0.01
+
+    studio_on_pure(mut st, .ApplyProductStyle(2u64)) // Hills
+    assert st.use_terrain
+    assert st.semantic_colors
+
+    studio_on_pure(mut st, .ApplyProductStyle(4u64)) // 2x2 Wall Grid
+    assert st.tile_grid == 2u64
+    assert !st.show_frame
+    assert std.f32.abs(st.size_mm - 200.0) < 0.01
+
+    studio_on_pure(mut st, .SetMapTool(3u64))
+    studio_on_pure(mut st, .MapPinClick { x: 400.0, y: 300.0 })
+    assert st.marker_pin is .Some(_)
+    assert st.map_tool_idx == 0u64
+    studio_on_pure(mut st, .ClearPin)
+    assert st.marker_pin is .None
+
+    let demo = core.sample_demo_map(st.center)
+    st.build_from_map(demo, "PLUS ULTRA")
+    assert st.cached_light is .Some(_)
+    studio_on_pure(mut st, .SetLightPreset(1u64))
+    assert st.light_idx == 1u64
+    assert st.view3d_dirty
+    studio_on_pure(mut st, .ToggleSemanticColors)
+    assert !st.semantic_colors
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+}
+
+test "Simple Auto mode is default and toggles cleanly with Advanced" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    assert !st.advanced_ui
+    assert st.auto_mode
+    assert std.f32.abs(st.size_mm - 180.0) < 0.01
+
+    let sh = ui.FakeShell {}
+    let scene_min = ui.Scene.open<StudioMsg>(512u64, 1040.0, 680.0)
+    let _ = st.update_viewport_size(1040.0, 680.0, 2.0)
+    let _ = scene_min.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    studio_on_pure(mut st, .SetQuickSize(220.0))
+    assert std.f32.abs(st.size_mm - 220.0) < 0.01
+
+    let demo = core.sample_demo_map(st.center)
+    st.build_from_map(demo, "AUTO DEMO")
+    let _ = scene_min.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    studio_on_pure(mut st, .SetUiMode(1u64))
+    assert st.advanced_ui
+    assert !st.auto_mode
+    let _ = scene_min.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+    studio_on_pure(mut st, .SetUiMode(0u64))
+    assert !st.advanced_ui
+    assert st.auto_mode
+}

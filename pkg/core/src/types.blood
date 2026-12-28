@@ -398,6 +398,10 @@ pub struct BuildConfig {
     pub show_coords: bool = true
     pub use_terrain: bool = false
     pub terrain_exaggeration: f64 = 1.8
+    pub terrain_step_layers: u16 = 3u16
+    pub terrain_elev_override: Option<(f64, f64)> = .None
+    pub subtitle: str = ""
+    pub marker_pin: Option<GeoCoord> = .None
     pub mask: Option<AreaMask> = .None
     pub title: str = ""
     pub profile: PrinterProfile = PrinterProfile {}
@@ -475,6 +479,34 @@ pub fn LayerSwapPlan.recolor(mut plan: LayerSwapPlan, theme: ColorTheme) {
     }
 }
 
+/// Looks up the filament RGB color assigned to a semantic `FeatureKind`.
+pub fn LayerSwapPlan.color_for_kind(plan: LayerSwapPlan, kind: FeatureKind) -> Rgb {
+    let n = plan.bands.len()
+    if n == 0u64 {
+        return Rgb.new(210u8, 210u8, 210u8)
+    }
+    let idx = if n <= 4u64 {
+        match kind {
+            .Water => 0u64
+            .Land | .Park => 1u64
+            .RoadMinor | .RoadMajor | .Frame => 2u64
+            .Building | .Label => 3u64
+            .Empty => 0u64
+        }
+    } else {
+        match kind {
+            .Water => 0u64
+            .Land => 1u64
+            .Park => 2u64
+            .RoadMinor | .RoadMajor | .Frame => 3u64
+            .Building | .Label => 4u64
+            .Empty => 0u64
+        }
+    }
+    let clamped = std.num.min<u64>(idx, n - 1u64)
+    plan.bands[clamped].rgb
+}
+
 /// Looks up the filament RGB color active at world elevation `z_mm`.
 pub fn LayerSwapPlan.color_at_z(plan: LayerSwapPlan, z_mm: f64) -> Rgb {
     if plan.bands.len() == 0 {
@@ -509,6 +541,138 @@ pub struct GeoSearchResult {
     pub short_name: str
     pub coord: GeoCoord
     pub boundary: Option<RegionBoundary> = .None
+}
+
+/// Truncates `s` to at most `max_bytes` without ever splitting a UTF-8 character.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+priv fn extract_ascii_label(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let alnum: u64 = 0u64
+    let prev_space = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 44u8 { break } // stop at first comma
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        if is_alpha || is_digit {
+            buf.push_byte(b)
+            alnum = alnum + 1u64
+            prev_space = false
+        } else if (b == 32u8 || b == 45u8) && !prev_space {
+            buf.push_byte(32u8)
+            prev_space = true
+        }
+    }
+    if alnum < 2u64 { return "" }
+    let out = std.text.from_utf8_slice(buf.view_of()) catch { _ => "" }
+    out.trim().clone()
+}
+
+/// Extracts a printable ASCII nameplate title from Nominatim's `short_name` or query fallback.
+/// Ensures non-Latin results like "渋谷区" fall back cleanly to "Shibuya" when searched as "Shibuya, Tokyo".
+pub fn ascii_title_fallback(primary: str, fallback: str) -> str {
+    let p = extract_ascii_label(primary)
+    if p.len() >= 2u64 { return p }
+    let f = extract_ascii_label(fallback)
+    if f.len() >= 2u64 { return f }
+    "MAP PLAQUE"
+}
+
+/// Computes elevation span (meters) across a 9x9 grid covering `[-radius_m..+radius_m]`.
+pub fn terrain_relief_span_m(tg: TerrainGrid, center: GeoCoord, radius_m: f64) -> f64 {
+    let mn: f64 = 1e9
+    let mx: f64 = -1e9
+    let count: u64 = 0u64
+    for iy in 0u64..9u64 {
+        let fy = (iy.to_f64() / 4.0) - 1.0
+        for ix in 0u64..9u64 {
+            let fx = (ix.to_f64() / 4.0) - 1.0
+            let coord = unproject_m(center, fx * radius_m, fy * radius_m)
+            if tg.sample_m(coord) is .Some(ev) {
+                if ev < mn { mn = ev }
+                if ev > mx { mx = ev }
+                count = count + 1u64
+            }
+        }
+    }
+    if count >= 2u64 && mx > mn { mx - mn } else { 0.0 }
+}
+
+/// Automatically tunes simplification, minor roads, and building relief for clean printing
+/// based on the selected area size and actual OpenStreetMap building density.
+pub fn auto_tune_config(cfg: BuildConfig, osm: OsmMap) -> (BuildConfig, str) {
+    let tuned = cfg.clone()
+    let b_count = osm.buildings.len()
+    let note_parts: Vec<str> = []
+
+    if cfg.radius_m > 3500.0 || b_count > 6000u64 {
+        tuned.simplify = .Strong
+        note_parts.push("strong cleanup")
+    } else if cfg.radius_m > 1200.0 || b_count > 2200u64 {
+        tuned.simplify = .Light
+        note_parts.push("light cleanup")
+    } else {
+        tuned.simplify = .Off
+        note_parts.push("full detail")
+    }
+
+    if cfg.radius_m > 2500.0 {
+        tuned.show_minor_roads = false
+        note_parts.push("major roads")
+    }
+
+    if cfg.show_buildings && b_count > 0u64 {
+        let sum_h: f64 = 0.0
+        for b in osm.buildings {
+            sum_h = sum_h + b.height_m
+        }
+        let avg_h = sum_h / b_count.to_f64()
+        if avg_h < 14.0 && cfg.radius_m >= 700.0 {
+            tuned.building_scale = std.f64.max(tuned.building_scale, 1.35)
+            note_parts.push("boosted skyline")
+        }
+    }
+
+    let summary = ""
+    for i in 0u64..note_parts.len() {
+        if i > 0u64 { summary.push(", ") }
+        summary.push(note_parts[i])
+    }
+    (move tuned, summary)
+}
+
+/// Estimated Bambu Lab X1C print metrics and slicer settings for a verified plaque.
+@derive(Eq, Show)
+pub struct PrintEstimate {
+    pub filament_g: f64
+    pub print_minutes: u64
+    pub ams_slots: u64
+    pub ams_swaps: u64
+    pub recipe: str
+}
+
+/// Estimates PLA filament usage, print time, AMS swap count, and recommended slicer recipe.
+pub fn estimate_print(report: DfmReport, plan: LayerSwapPlan, profile: PrinterProfile, use_terrain: bool) -> PrintEstimate {
+    let vol_cm3 = std.f64.max(0.0, report.signed_volume_mm3 / 1000.0)
+    let ams_slots = std.num.max<u64>(1u64, plan.bands.len())
+    let ams_swaps = estimate_3mf_swaps(plan, use_terrain)
+    let purge_g = if use_terrain { 18.0 } else { 3.5 * ams_swaps.to_f64() }
+    let filament_g = vol_cm3 * 0.38 * 1.24 + purge_g
+    let raw_min = vol_cm3 * 1.9 + plan.total_layers.to_f64() * 0.18 + ams_swaps.to_f64() * 1.4
+    let print_minutes = std.num.max<u64>(10u64, std.f64.round(raw_min).to_u64())
+    let recipe = "${fmt_fixed(profile.layer_height_mm, 2u64)}mm | Arachne | 15% Gyroid | 5mm Brim"
+    PrintEstimate {
+        filament_g
+        print_minutes
+        ams_slots
+        ams_swaps
+        recipe
+    }
 }
 
 /// Format a floating-point number with `decimals` digits after the decimal point.

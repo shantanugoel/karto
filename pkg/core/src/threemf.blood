@@ -1,25 +1,25 @@
 namespace core
 
-/// Escapes special XML characters so names and attributes are safe inside 3MF documents.
+/// Escapes special XML characters byte-safely so UTF-8 names and attributes never trap.
 pub fn xml_escape(s: str) -> str {
-    let out = ""
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 16u64)
     for i in 0u64..s.len() {
         let b = s.byte(i)
         if b == 38u8 {
-            out.push("&amp;")
+            buf.push_byte(38u8); buf.push_byte(97u8); buf.push_byte(109u8); buf.push_byte(112u8); buf.push_byte(59u8)
         } else if b == 60u8 {
-            out.push("&lt;")
+            buf.push_byte(38u8); buf.push_byte(108u8); buf.push_byte(116u8); buf.push_byte(59u8)
         } else if b == 62u8 {
-            out.push("&gt;")
+            buf.push_byte(38u8); buf.push_byte(103u8); buf.push_byte(116u8); buf.push_byte(59u8)
         } else if b == 34u8 {
-            out.push("&quot;")
+            buf.push_byte(38u8); buf.push_byte(113u8); buf.push_byte(117u8); buf.push_byte(111u8); buf.push_byte(116u8); buf.push_byte(59u8)
         } else if b == 39u8 {
-            out.push("&apos;")
+            buf.push_byte(38u8); buf.push_byte(97u8); buf.push_byte(112u8); buf.push_byte(111u8); buf.push_byte(115u8); buf.push_byte(59u8)
         } else {
-            out.push(s[i..i + 1u64])
+            buf.push_byte(b)
         }
     }
-    out
+    std.text.from_utf8_slice(buf.view_of()) catch { _ => "" }
 }
 
 priv fn hex_digit(v: u8) -> u8 {
@@ -27,16 +27,15 @@ priv fn hex_digit(v: u8) -> u8 {
 }
 
 priv fn rgb_hex(c: Rgb) -> str {
-    let out = "#"
-    let bytes: [u8; 3] = [c.r, c.g, c.b]
-    for b in bytes {
-        let buf = std.bytes.Bytes.with_capacity(2u64)
-        buf.push_byte(hex_digit(b >> 4u8))
-        buf.push_byte(hex_digit(b & 0x0Fu8))
-        let piece = std.text.from_utf8_slice(buf.view_of()) catch { _ => "00" }
-        out.push(piece)
-    }
-    out
+    let buf = std.bytes.Bytes.with_capacity(7u64)
+    buf.push_byte(35u8)
+    buf.push_byte(hex_digit(c.r >> 4u8))
+    buf.push_byte(hex_digit(c.r & 0x0Fu8))
+    buf.push_byte(hex_digit(c.g >> 4u8))
+    buf.push_byte(hex_digit(c.g & 0x0Fu8))
+    buf.push_byte(hex_digit(c.b >> 4u8))
+    buf.push_byte(hex_digit(c.b & 0x0Fu8))
+    std.text.from_utf8_slice(buf.view_of()) catch { _ => "#CCCCCC" }
 }
 
 priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
@@ -72,7 +71,7 @@ priv struct ZipEntry {
     data: Vec<u8>
 }
 
-priv fn pack_zip_stored(entries: [ZipEntry]) -> Vec<u8> {
+priv fn pack_zip_deflated(entries: [ZipEntry]) -> Vec<u8> {
     let out: Vec<u8> = []
     let cd: Vec<u8> = []
     let count: u16 = 0u16
@@ -80,36 +79,44 @@ priv fn pack_zip_stored(entries: [ZipEntry]) -> Vec<u8> {
     for entry in entries {
         let name_b = std.bytes.of_str(entry.name)
         let name_len = name_b.len().to_u16()
-        let data_len = entry.data.len().to_u32()
+        let uncomp_len = entry.data.len().to_u32()
         let crc = crc32_ieee(entry.data.view_of())
+        let comp = deflate_raw(entry.data.view_of())
+        let use_deflate = comp.len() < entry.data.len()
+        let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+        let comp_len = if use_deflate { comp.len().to_u32() } else { uncomp_len }
         let local_offset = out.len().to_u32()
 
         // Local file header (30 bytes + name).
         push_u32_le(mut out, 0x04034B50u32)
         push_u16_le(mut out, 20u16) // version needed
         push_u16_le(mut out, 0u16)  // flags
-        push_u16_le(mut out, 0u16)  // method 0 = STORED
+        push_u16_le(mut out, method)
         push_u16_le(mut out, 0u16)  // mod time
         push_u16_le(mut out, 0u16)  // mod date
         push_u32_le(mut out, crc)
-        push_u32_le(mut out, data_len)
-        push_u32_le(mut out, data_len)
+        push_u32_le(mut out, comp_len)
+        push_u32_le(mut out, uncomp_len)
         push_u16_le(mut out, name_len)
         push_u16_le(mut out, 0u16)  // extra len
         for b in name_b { out.push(b) }
-        for b in entry.data { out.push(b) }
+        if use_deflate {
+            for b in comp { out.push(b) }
+        } else {
+            for b in entry.data { out.push(b) }
+        }
 
         // Central directory file header (46 bytes + name).
         push_u32_le(mut cd, 0x02014B50u32)
         push_u16_le(mut cd, 20u16) // version made by
         push_u16_le(mut cd, 20u16) // version needed
         push_u16_le(mut cd, 0u16)  // flags
-        push_u16_le(mut cd, 0u16)  // method STORED
+        push_u16_le(mut cd, method)
         push_u16_le(mut cd, 0u16)  // mod time
         push_u16_le(mut cd, 0u16)  // mod date
         push_u32_le(mut cd, crc)
-        push_u32_le(mut cd, data_len)
-        push_u32_le(mut cd, data_len)
+        push_u32_le(mut cd, comp_len)
+        push_u32_le(mut cd, uncomp_len)
         push_u16_le(mut cd, name_len)
         push_u16_le(mut cd, 0u16)  // extra len
         push_u16_le(mut cd, 0u16)  // comment len
@@ -156,14 +163,73 @@ pub fn extract_band_slab(hf: Heightfield, start_layer: u16, end_layer: u16) -> (
     (move slab, z_off, any)
 }
 
-/// Encodes `hf` and `plan` as a standard multi-color `.3mf` archive ready for Bambu Studio / AMS.
-/// Each filament Z band becomes a separate watertight sub-object linked to `<basematerials>`
-/// inside a single `<components>` assembly so colors map directly to AMS slots on import.
-pub fn encode_3mf_multicolor(hf: Heightfield, plan: LayerSwapPlan, model_name: str) -> Vec<u8> {
-    let safe_name = xml_escape(if model_name.trim().len() > 0u64 { model_name.trim() } else { "MapTo3D" })
-    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n"
-    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n"
+priv fn kind_to_band_idx(kind: FeatureKind, n_bands: u64) -> u64 {
+    if n_bands <= 4u64 {
+        match kind {
+            .Water => 0u64
+            .Land | .Park => 1u64
+            .RoadMinor | .RoadMajor | .Frame => 2u64
+            .Building | .Label => 3u64
+            .Empty => 0u64
+        }
+    } else {
+        match kind {
+            .Water => 0u64
+            .Land => 1u64
+            .Park => 2u64
+            .RoadMinor | .RoadMajor | .Frame => 3u64
+            .Building | .Label => 4u64
+            .Empty => 0u64
+        }
+    }
+}
 
+/// Splits `hf` into semantic per-feature slabs sitting on top of the solid water/base slab.
+/// Used for hilly DEM terrain so land, parks, roads, and buildings keep their true AMS colors
+/// across sloped hills instead of turning into one monochrome top Z-band.
+pub fn extract_semantic_slabs(hf: Heightfield, plan: LayerSwapPlan) -> Vec<(u64, Heightfield, f32)> {
+    let out: Vec<(u64, Heightfield, f32)> = []
+    let n_bands = plan.bands.len()
+    if n_bands == 0u64 { return out }
+    let water_l = plan.bands[0].end_layer
+    let (base_slab, base_z, base_any) = extract_band_slab(hf, 1u16, water_l)
+    if base_any {
+        out.push((0u64, move base_slab, base_z))
+    }
+    let z_off = (water_l.to_f64() * hf.layer_height_mm).to_f32()
+    for b in 1u64..n_bands {
+        let slab = Heightfield.new(hf.width, hf.height, hf.cell_mm, hf.layer_height_mm)
+        let any = false
+        for i in 0u64..hf.layers.len() {
+            let h = hf.layers[i]
+            if h <= water_l { continue }
+            let bi = std.num.max<u64>(1u64, std.num.min<u64>(kind_to_band_idx(FeatureKind.from_u8(hf.kinds[i]), n_bands), n_bands - 1u64))
+            if bi == b {
+                slab.layers[i] = h - water_l
+                any = true
+            }
+        }
+        if any {
+            out.push((b, move slab, z_off))
+        }
+    }
+    out
+}
+
+/// Estimates filament change count for a multi-color `.3mf` print.
+pub fn estimate_3mf_swaps(plan: LayerSwapPlan, use_terrain: bool) -> u64 {
+    let n = plan.bands.len()
+    if n <= 1u64 { return 0u64 }
+    if use_terrain {
+        std.num.max<u64>(n - 1u64, (plan.total_layers.to_u64() * 2u64) / 3u64)
+    } else {
+        n - 1u64
+    }
+}
+
+/// Builds `(3dmodel.model XML, Metadata/model_settings.config XML)` for a multi-color `.3mf` archive.
+pub fn build_3mf_xml(hf: Heightfield, plan: LayerSwapPlan, model_name: str, semantic_mode: bool) -> (str, str) {
+    let safe_name = xml_escape(if model_name.trim().len() > 0u64 { model_name.trim() } else { "MapTo3D" })
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     xml.push("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n")
     xml.push("  <metadata name=\"Title\">$safe_name</metadata>\n")
@@ -176,16 +242,31 @@ pub fn encode_3mf_multicolor(hf: Heightfield, plan: LayerSwapPlan, model_name: s
     }
     xml.push("    </basematerials>\n")
 
-    let comp_ids: Vec<(u32, u64)> = []
-    for i in 0u64..plan.bands.len() {
-        let b = plan.bands[i]
-        let (slab, z_off, has_cells) = extract_band_slab(hf, b.start_layer, b.end_layer)
-        if !has_cells { continue }
-        let mesh = mesh_heightfield(slab)
+    let slabs: Vec<(u64, Heightfield, f32)> = if semantic_mode {
+        extract_semantic_slabs(hf, plan)
+    } else {
+        let tmp: Vec<(u64, Heightfield, f32)> = []
+        for i in 0u64..plan.bands.len() {
+            let b = plan.bands[i]
+            let (slab, z_off, has_cells) = extract_band_slab(hf, b.start_layer, b.end_layer)
+            if has_cells {
+                tmp.push((i, move slab, z_off))
+            }
+        }
+        move tmp
+    }
+
+    let comp_ids: Vec<(u32, u64, str)> = []
+    for entry in slabs {
+        let band_idx = entry.0
+        let z_off = entry.2
+        let b = plan.bands[band_idx]
+        let mesh = mesh_heightfield(entry.1)
         if mesh.tris.len() == 0u64 { continue }
-        let oid: u32 = (2u64 + i).to_u32()
-        comp_ids.push((oid, i))
-        xml.push("    <object id=\"$oid\" name=\"${xml_escape(b.name)}\" type=\"model\" pid=\"1\" pindex=\"$i\">\n")
+        let oid: u32 = (2u64 + band_idx).to_u32()
+        let esc_bname = xml_escape(b.name)
+        comp_ids.push((oid, band_idx, esc_bname.clone()))
+        xml.push("    <object id=\"$oid\" name=\"$esc_bname\" type=\"model\" pid=\"1\" pindex=\"$band_idx\">\n")
         xml.push("      <mesh>\n        <vertices>\n")
         for v in mesh.vertices {
             let vz = v.z + z_off
@@ -205,10 +286,37 @@ pub fn encode_3mf_multicolor(hf: Heightfield, plan: LayerSwapPlan, model_name: s
     xml.push("      </components>\n    </object>\n")
     xml.push("  </resources>\n  <build>\n    <item objectid=\"100\"/>\n  </build>\n</model>\n")
 
+    // Bambu Studio / OrcaSlicer object & AMS extruder assignment metadata.
+    let cfg_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n  <object id=\"100\">\n    <metadata key=\"name\" value=\"$safe_name\"/>\n    <metadata key=\"extruder\" value=\"1\"/>\n"
+    for ci in comp_ids {
+        let ext = ci.1 + 1u64
+        cfg_xml.push("    <part id=\"${ci.0}\" subtype=\"normal_part\">\n")
+        cfg_xml.push("      <metadata key=\"name\" value=\"${ci.2}\"/>\n")
+        cfg_xml.push("      <metadata key=\"extruder\" value=\"$ext\"/>\n")
+        cfg_xml.push("    </part>\n")
+    }
+    cfg_xml.push("  </object>\n</config>\n")
+    (move xml, move cfg_xml)
+}
+
+/// Encodes `hf` and `plan` as a DEFLATE-compressed multi-color `.3mf` archive for Bambu Studio / AMS.
+/// Includes `Metadata/model_settings.config` so each part maps directly to its AMS extruder slot.
+/// When `semantic_mode` is true (DEM terrain), colors are split by feature kind rather than Z height.
+pub fn encode_3mf_multicolor_ex(hf: Heightfield, plan: LayerSwapPlan, model_name: str, semantic_mode: bool) -> Vec<u8> {
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n  <Default Extension=\"config\" ContentType=\"application/xml\"/>\n</Types>\n"
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n"
+    let (xml, cfg_xml) = build_3mf_xml(hf, plan, model_name, semantic_mode)
+
     let entries: Vec<ZipEntry> = [
         ZipEntry { name: "[Content_Types].xml", data: std.bytes.of_str(content_types) },
         ZipEntry { name: "_rels/.rels", data: std.bytes.of_str(rels) },
         ZipEntry { name: "3D/3dmodel.model", data: std.bytes.of_str(xml) },
+        ZipEntry { name: "Metadata/model_settings.config", data: std.bytes.of_str(cfg_xml) },
     ]
-    pack_zip_stored(entries.view_of())
+    pack_zip_deflated(entries.view_of())
+}
+
+/// Convenience wrapper for flat Z-band multi-color `.3mf` export.
+pub fn encode_3mf_multicolor(hf: Heightfield, plan: LayerSwapPlan, model_name: str) -> Vec<u8> {
+    encode_3mf_multicolor_ex(hf, plan, model_name, false)
 }

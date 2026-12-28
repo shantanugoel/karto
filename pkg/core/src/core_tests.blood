@@ -392,16 +392,22 @@ test "multi-color 3MF encoder writes valid ZIP archive with basematerials and co
     let _ = sanitize_heightfield(mut hf, cfg.profile)
     let bytes = encode_3mf_multicolor(hf, plan, "Tokyo & Shibuya")
     assert bytes.len() > 1000u64
-    // ZIP local header magic "PK\x03\x04".
+    // ZIP local header magic "PK\x03\x04" and DEFLATE method 8.
     assert bytes[0] == 0x50u8 && bytes[1] == 0x4Bu8 && bytes[2] == 0x03u8 && bytes[3] == 0x04u8
+    assert bytes[8] == 8u8 && bytes[9] == 0u8
     let txt = std.text.from_utf8_lossy(bytes.view_of())
     assert txt.contains("[Content_Types].xml")
     assert txt.contains("_rels/.rels")
     assert txt.contains("3D/3dmodel.model")
-    assert txt.contains("<basematerials")
-    assert txt.contains("<components>")
-    assert txt.contains("Tokyo &amp; Shibuya")
-    assert txt.contains("Buildings &amp; Title")
+    assert txt.contains("Metadata/model_settings.config")
+    let (model_xml, cfg_xml) = build_3mf_xml(hf, plan, "Tokyo & Shibuya", false)
+    assert model_xml.contains("<basematerials")
+    assert model_xml.contains("<components>")
+    assert model_xml.contains("Tokyo &amp; Shibuya")
+    assert model_xml.contains("Buildings &amp; Title")
+    assert cfg_xml.contains("extruder")
+    assert cfg_xml.contains("normal_part")
+    assert bytes.len() < model_xml.len() / 2u64
 }
 
 test "terrain DEM elevation relief and fractional zoom keep mesh manifold" {
@@ -560,4 +566,116 @@ test "font layout enforces printable stroke width" {
         assert l.width_mm <= 80.01
     }
     assert layout_title("", 80.0, 9.0, 0.6) is .None
+}
+
+test "utf8 safe truncation and xml escaping handle non-ASCII scripts" {
+    let jp = "渋谷区, 東京都, 日本, 〒150-0002 Shibuya City, Tokyo, Japan"
+    let kn = "ಬೆಂಗಳೂರು, ಕರ್ನಾಟಕ, ಭಾರತ, Bengaluru, Karnataka, India"
+    let fr = "Montréal & Québec <City> \"Test\" '1'"
+    let t_jp = truncate_utf8(jp, 20u64)
+    assert t_jp.len() <= 20u64
+    let t_kn = truncate_utf8(kn, 25u64)
+    assert t_kn.len() <= 25u64
+    let esc_jp = xml_escape(jp)
+    assert esc_jp.contains("渋谷区")
+    let esc_fr = xml_escape(fr)
+    assert esc_fr.contains("&amp;")
+    assert esc_fr.contains("&lt;City&gt;")
+    assert esc_fr.contains("&quot;Test&quot;")
+    assert esc_fr.contains("&apos;1&apos;")
+}
+
+test "deflate compresses repetitive XML and semantic 3MF writes Bambu metadata" {
+    let empty_c = deflate_raw([])
+    assert empty_c.len() >= 2u64
+
+    let raw_xml = ""
+    for i in 0u64..120u64 {
+        raw_xml.push("  <vertex x=\"12.345\" y=\"67.890\" z=\"1.200\"/>\n")
+    }
+    let raw_b = std.bytes.of_str(raw_xml)
+    let comp = deflate_raw(raw_b.view_of())
+    assert comp.len() * 3u64 < raw_b.len()
+
+    let center = GeoCoord.new(35.6595, 139.7005)
+    let map = sample_demo_map(center)
+    let cfg = BuildConfig { center, radius_m: 400.0, size_mm: 80.0, cell_mm: 0.7, subtitle: "TOKYO 2026", marker_pin: .Some(center), ..BuildConfig {} }
+    let (hf, plan, _) = build_heightfield(map, cfg)
+    let _ = sanitize_heightfield(mut hf, cfg.profile)
+    let mf_flat = encode_3mf_multicolor_ex(hf, plan, "渋谷区 & Tokyo", false)
+    let mf_sem = encode_3mf_multicolor_ex(hf, plan, "渋谷区 & Tokyo", true)
+    assert mf_flat.len() > 200u64
+    assert mf_sem.len() > 200u64
+    // ZIP local header magic PK\x03\x04 and compression method 8 (DEFLATE).
+    assert mf_flat[0] == 0x50u8 && mf_flat[1] == 0x4Bu8 && mf_flat[2] == 0x03u8 && mf_flat[3] == 0x04u8
+    assert mf_flat[8] == 8u8 && mf_flat[9] == 0u8
+}
+
+test "landmark pin, custom subtitle, 2x2 tile centers, and print estimate stay manifold" {
+    let center = GeoCoord.new(35.6595, 139.7005)
+    let map = sample_demo_map(center)
+    let cfg_pin = BuildConfig {
+        center
+        radius_m: 400.0
+        size_mm: 84.0
+        cell_mm: 0.65
+        title: "SHIBUYA"
+        subtitle: "OUR SPOT"
+        marker_pin: .Some(center)
+        ..BuildConfig {}
+    }
+    let (hf_pin, plan, _) = build_heightfield(map, cfg_pin)
+    let _ = sanitize_heightfield(mut hf_pin, cfg_pin.profile)
+    let mesh = mesh_heightfield(hf_pin)
+    let rep = verify_mesh(mesh, cfg_pin.profile)
+    assert rep.passed
+    assert rep.watertight
+    assert rep.overhang_tris == 0u64
+
+    let est = estimate_print(rep, plan, cfg_pin.profile, false)
+    assert est.filament_g > 5.0
+    assert est.print_minutes >= 10u64
+    assert est.ams_slots >= 4u64
+
+    // 2x2 tile sub-centers partition north/south and west/east symmetrically.
+    let (nw, sr) = tile_sub_center(center, 1000.0, 0.0, 0u64, 0u64, 2u64)
+    let (se, _) = tile_sub_center(center, 1000.0, 0.0, 1u64, 1u64, 2u64)
+    assert std.f64.abs(sr - 500.0) < 1e-6
+    assert nw.lat > center.lat && nw.lon < center.lon
+    assert se.lat < center.lat && se.lon > center.lon
+}
+
+test "auto mode tunes density, detects terrain relief, and falls back non-Latin titles" {
+    assert ascii_title_fallback("渋谷区", "Shibuya, Tokyo") == "Shibuya"
+    assert ascii_title_fallback("Bengaluru", "Bengaluru, India") == "Bengaluru"
+    assert ascii_title_fallback("東京", "日本") == "MAP PLAQUE"
+
+    let center = GeoCoord.new(37.7749, -122.4194)
+    let map = sample_demo_map(center)
+    let small_cfg = BuildConfig { center, radius_m: 400.0, ..BuildConfig {} }
+    let (t_small, _) = auto_tune_config(small_cfg, map)
+    assert t_small.simplify is .Off
+    assert t_small.show_minor_roads
+
+    let city_cfg = BuildConfig { center, radius_m: 4500.0, ..BuildConfig {} }
+    let (t_city, note_city) = auto_tune_config(city_cfg, map)
+    assert t_city.simplify is .Strong
+    assert !t_city.show_minor_roads
+    assert note_city.contains("strong cleanup")
+
+    let (cwx, cwy) = latlon_to_world_px(center, 12u32)
+    let tx = std.f64.floor(cwx / 256.0).to_u32()
+    let ty = std.f64.floor(cwy / 256.0).to_u32()
+    let flat_elev = Vec.filled<f32>(256u64 * 256u64, 10.0)
+    let tg_flat = TerrainGrid { zoom: 12u32, min_tx: tx, min_ty: ty, width_px: 256u64, height_px: 256u64, elev_m: move flat_elev }
+    assert terrain_relief_span_m(tg_flat, center, 1000.0) < 1.0
+
+    let hill_elev = Vec.filled<f32>(256u64 * 256u64, 0.0)
+    for y in 0u64..256u64 {
+        for x in 0u64..256u64 {
+            hill_elev[y * 256u64 + x] = (x.to_f32() * 1.5)
+        }
+    }
+    let tg_hill = TerrainGrid { zoom: 12u32, min_tx: tx, min_ty: ty, width_px: 256u64, height_px: 256u64, elev_m: move hill_elev }
+    assert terrain_relief_span_m(tg_hill, center, 1200.0) > 45.0
 }

@@ -17,6 +17,7 @@ pub enum StudioTab {
 pub enum TextFieldId {
     Search
     Title
+    Subtitle
     Export
 }
 
@@ -30,6 +31,9 @@ pub enum StudioMsg {
     DismissSuggestions
     FieldMultiClick { target: TextFieldId, clicks: u32 }
     ApplyPreset(u64)
+    ApplyProductStyle(u64)
+    SetUiMode(u64)
+    SetQuickSize(f32)
     ZoomIn
     ZoomOut
     FitZoom
@@ -41,6 +45,8 @@ pub enum StudioMsg {
     MapWheel { dy: f32, precise: bool }
     SetMapTool(u64)
     MapMaskClick { x: f32, y: f32 }
+    MapPinClick { x: f32, y: f32 }
+    ClearPin
     FinishDraftMask
     ClearMask
     SetOuterMode(u64)
@@ -68,6 +74,7 @@ pub enum StudioMsg {
     SetBuildingScale(f32)
     SetTheme(u64)
     TitleEdit(ui.FieldChange)
+    SubtitleEdit(ui.FieldChange)
     BuildLiveMap
     BuildDemoMap
     CamPreset(u64)
@@ -77,6 +84,8 @@ pub enum StudioMsg {
     View3dPointerUp
     View3dWheel { dy: f32, precise: bool }
     SetShadingMode(u64)
+    SetLightPreset(u64)
+    ToggleSemanticColors
     ToggleSlice
     SetSliceLayer(f32)
     StepSliceLayer(i64)
@@ -84,6 +93,7 @@ pub enum StudioMsg {
     ExportEdit(ui.FieldChange)
     ExportStl
     Export3mf
+    ExportTileGrid
 }
 
 @derive(Copy, Eq, Show)
@@ -96,6 +106,7 @@ pub enum PendingIo {
     BuildDemo
     ExportStl
     Export3mf
+    ExportTileGrid
 }
 
 /// Request sent to the background job worker (keeps UI fully responsive during HTTP + meshing).
@@ -106,6 +117,8 @@ pub enum JobReq {
         cfg: core.BuildConfig
         label: str
         use_demo: bool
+        auto_mode: bool
+        is_coaster: bool
         cached_osm: Option<core.OsmMap>
         osm_key: str
     }
@@ -124,6 +137,9 @@ pub enum JobRes {
         warnings: Vec<str>
         osm_map: core.OsmMap
         osm_key: str
+        terrain: Option<core.TerrainGrid>
+        used_terrain: bool
+        auto_note: str
         from_cache: bool
         err: str
     }
@@ -152,6 +168,7 @@ pub struct StudioState {
     pub presets: Vec<LocationPreset> = []
     pub search_field: ui.TextField = ui.TextField {}
     pub title_field: ui.TextField = ui.TextField {}
+    pub subtitle_field: ui.TextField = ui.TextField {}
     pub export_field: ui.TextField = ui.TextField {}
 
     // Type-ahead search autocomplete state.
@@ -170,7 +187,13 @@ pub struct StudioState {
     pub lock_area: bool = false
     pub bearing_deg: f32 = 0.0
     pub shape_idx: u64 = 1u64 // 0=Rect, 1=Rounded, 2=Circle, 3=Hex, 4=Oct
-    pub size_mm: f32 = 120.0
+    pub product_idx: u64 = 0u64 // 0=Plaque, 1=Coaster, 2=Hills, 3=Cutout, 4=2x2
+    pub advanced_ui: bool = false
+    pub auto_mode: bool = true
+    pub auto_summary: str = ""
+    pub size_mm: f32 = 180.0
+    pub max_height_mm: f32 = 14.0
+    pub tile_grid: u64 = 1u64
     pub detail_idx: u64 = 1u64 // 0=Fast, 1=Std, 2=Fine
     pub simplify_idx: u64 = 0u64 // 0=Auto, 1=Off, 2=Light, 3=Strong
     pub show_buildings: bool = true
@@ -192,9 +215,10 @@ pub struct StudioState {
     pub outer_mode_idx: u64 = 0u64 // 0=Base, 1=Flat, 2=Cutout
     pub mask_exclude: bool = false
     pub draft_mask_pts: Vec<core.GeoCoord> = []
+    pub marker_pin: Option<core.GeoCoord> = .None
 
     // Active pointer drag and wheel accumulation state.
-    pub map_tool_idx: u64 = 0u64 // 0=Pan, 1=Rotate, 2=Mask
+    pub map_tool_idx: u64 = 0u64 // 0=Pan, 1=Rotate, 2=Mask, 3=Pin
     pub map_dragging: bool = false
     pub map_rotating: bool = false
     pub map_rot_start_angle: f32 = 0.0
@@ -212,6 +236,8 @@ pub struct StudioState {
     pub ram_tiles: Vec<render.CachedMapTile> = []
     pub cached_osm: Option<core.OsmMap> = .None
     pub cached_osm_key: str = ""
+    pub cached_terrain: Option<core.TerrainGrid> = .None
+    pub cached_light: Option<render.LightField> = .None
 
     // Active generated/loaded 3D model state.
     pub has_model: bool = false
@@ -227,6 +253,8 @@ pub struct StudioState {
     // 3D viewport state.
     pub cam: render.OrbitCamera = render.OrbitCamera { target: math.Vec3 { x: 60.0, y: 60.0, z: 4.0 }, yaw: -0.72, pitch: 0.68, distance: 190.0, fov_y: 0.72 }
     pub shading_idx: u64 = 0u64
+    pub light_idx: u64 = 0u64 // 0=Studio, 1=Golden, 2=Noir
+    pub semantic_colors: bool = true
     pub slice_enabled: bool = false
     pub slice_layer: u16 = 1u16
     pub total_layers: u16 = 1u16
@@ -250,7 +278,7 @@ pub fn StudioState.new_default(cache_dir: str) -> StudioState {
         ..StudioState {}
     }
     st.title_field.set("SHIBUYA")
-    st.export_field.set("shibuya_120mm.stl")
+    st.export_field.set("shibuya_180mm.3mf")
     st
 }
 
@@ -313,6 +341,14 @@ pub fn shading_from_idx(idx: u64) -> render.ShadingMode {
     }
 }
 
+pub fn light_from_idx(idx: u64) -> render.LightPreset {
+    match idx {
+        1u64 => .Golden
+        2u64 => .Noir
+        _ => .Studio
+    }
+}
+
 pub fn simplify_from_idx(idx: u64) -> core.SimplifyMode {
     match idx {
         1u64 => .Off
@@ -349,6 +385,7 @@ pub fn StudioState.current_config(s: StudioState) -> core.BuildConfig {
         shape: shape_from_idx(s.shape_idx)
         show_frame: s.show_frame
         building_scale: s.building_scale.to_f64()
+        max_height_mm: s.max_height_mm.to_f64()
         bearing_deg: s.bearing_deg.to_f64()
         simplify: simplify_from_idx(s.simplify_idx)
         show_buildings: s.show_buildings
@@ -359,6 +396,9 @@ pub fn StudioState.current_config(s: StudioState) -> core.BuildConfig {
         ams_4color: s.ams_4color
         show_coords: s.show_coords
         use_terrain: s.use_terrain
+        terrain_step_layers: 3u16
+        subtitle: s.subtitle_field.value.clone()
+        marker_pin: s.marker_pin
         mask: move mask_copy
         title: s.title_field.value.clone()
         profile: prof
@@ -417,6 +457,11 @@ pub fn StudioState.apply_built_model(
         std.num.max<u16>(core.mm_to_layers(mesh.bounds().size_z().to_f64(), lh), 1u16)
     }
     s.slice_layer = s.total_layers
+    s.cached_light = if hf is .Some(h) {
+        .Some(render.bake_light_field(h, light_from_idx(s.light_idx)))
+    } else {
+        .None
+    }
     s.last_hf = move hf
     s.mesh = move mesh
     s.report = .Some(move report)
@@ -486,6 +531,8 @@ priv fn build_map_overlay(s: StudioState) -> render.MapOverlay {
     render.MapOverlay {
         mask_rings: move rings
         draft_pts: s.draft_mask_pts.clone()
+        marker_pin: s.marker_pin
+        tile_grid: s.tile_grid
         exclude
         cutout
     }
@@ -519,6 +566,8 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
         let lh = s.current_profile().layer_height_mm.to_f32()
         let opts = render.Render3dOpts {
             mode: shading_from_idx(s.shading_idx)
+            semantic_colors: s.semantic_colors
+            light_preset: light_from_idx(s.light_idx)
             slice_enabled: s.slice_enabled
             slice_z_mm: s.slice_layer.to_f32() * lh
             layer_height_mm: lh
@@ -526,9 +575,11 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
             antialias: !fast_3d
             ..render.Render3dOpts {}
         }
+        let hf_opt: Option<view core.Heightfield> = if s.last_hf is .Some(h) { .Some(h) } else { .None }
+        let light_opt: Option<view render.LightField> = if s.cached_light is .Some(lf) { .Some(lf) } else { .None }
         let rep_opt: Option<view core.DfmReport> = if s.report is .Some(r) { .Some(r) } else { .None }
         let plan_opt: Option<view core.LayerSwapPlan> = if s.swap_plan is .Some(p) { .Some(p) } else { .None }
-        let fb = render.render_mesh_3d(w, h, s.mesh, rep_opt, plan_opt, s.cam, opts)
+        let fb = render.render_mesh_3d_ex(w, h, s.mesh, hf_opt, light_opt, rep_opt, plan_opt, s.cam, opts)
         upload_fb(s, s.view3d_img, fb)
         s.view3d_dirty = false
     }
@@ -537,8 +588,9 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
 priv fn select_suggestion(mut s: StudioState, idx: u64) {
     if idx >= s.suggestions.len() { return }
     let hit = s.suggestions[idx]
+    let safe_title = core.ascii_title_fallback(hit.short_name, s.search_field.value)
     s.center = hit.coord
-    s.title_field.set(hit.short_name)
+    s.title_field.set(safe_title)
     s.search_field.set(hit.short_name)
     s.show_suggestions = false
     s.suggestion_idx = -1
@@ -547,6 +599,9 @@ priv fn select_suggestion(mut s: StudioState, idx: u64) {
     if hit.boundary is .Some(b) {
         s.center = b.bbox_center()
         s.radius_m = b.suggested_radius_m(s.center).to_f32()
+        if s.auto_mode && s.product_idx != 1u64 && s.size_mm < 180.0 {
+            s.size_mm = 180.0
+        }
         s.active_mask = .Some(core.AreaMask {
             name: hit.short_name.clone()
             polygons: b.polygons.clone()
@@ -624,6 +679,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             match target {
                 .Search => apply_multi_click(mut s.search_field, clicks)
                 .Title => apply_multi_click(mut s.title_field, clicks)
+                .Subtitle => apply_multi_click(mut s.subtitle_field, clicks)
                 .Export => apply_multi_click(mut s.export_field, clicks)
             }
         }
@@ -632,8 +688,85 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .BuildDemoMap => { s.pending_io = .BuildDemo }
         .ExportStl => { s.pending_io = .ExportStl }
         .Export3mf => { s.pending_io = .Export3mf }
+        .ExportTileGrid => { s.pending_io = .ExportTileGrid }
         .TitleEdit(ch) => { let _ = s.title_field.apply_change(ch) }
+        .SubtitleEdit(ch) => { let _ = s.subtitle_field.apply_change(ch) }
         .ExportEdit(ch) => { let _ = s.export_field.apply_change(ch) }
+        .SetUiMode(idx) => {
+            if idx == 1u64 {
+                s.advanced_ui = true
+                s.auto_mode = false
+            } else {
+                s.advanced_ui = false
+                s.auto_mode = true
+            }
+        }
+        .SetQuickSize(sz) => {
+            s.size_mm = sz
+        }
+        .ApplyProductStyle(idx) => {
+            s.product_idx = idx
+            match idx {
+                0u64 => {
+                    s.shape_idx = 1u64
+                    s.size_mm = 180.0
+                    s.show_frame = true
+                    s.show_buildings = true
+                    s.max_height_mm = 14.0
+                    s.use_terrain = false
+                    s.tile_grid = 1u64
+                    s.status_is_err = false
+                    s.status_msg = "Wall Plaque: beveled gallery frame + title & coords."
+                }
+                1u64 => {
+                    s.shape_idx = 2u64
+                    s.size_mm = 98.0
+                    s.show_frame = true
+                    s.show_buildings = false
+                    s.max_height_mm = 4.6
+                    s.use_terrain = false
+                    s.tile_grid = 1u64
+                    s.status_is_err = false
+                    s.status_msg = "Coaster: 98 mm circular road/water relief (flat-topped)."
+                }
+                2u64 => {
+                    s.shape_idx = 1u64
+                    s.size_mm = 180.0
+                    s.show_frame = true
+                    s.show_buildings = true
+                    s.max_height_mm = 16.0
+                    s.use_terrain = true
+                    s.semantic_colors = true
+                    s.tile_grid = 1u64
+                    s.status_is_err = false
+                    s.status_msg = "Topo Hills: real DEM elevation terraces with semantic AMS colors."
+                }
+                3u64 => {
+                    s.outer_mode_idx = 2u64
+                    s.tile_grid = 1u64
+                    if s.active_mask is .Some(m) {
+                        let upd = m.clone()
+                        upd.outer_mode = .Cutout
+                        s.active_mask = .Some(move upd)
+                        s.status_msg = "Cutout: arbitrary silhouette with raised border rim."
+                    } else {
+                        s.status_msg = "Cutout ready: search a city boundary or draw one with the Mask tool."
+                    }
+                    s.status_is_err = false
+                }
+                _ => {
+                    s.shape_idx = 0u64
+                    s.size_mm = 200.0
+                    s.show_frame = false
+                    s.show_buildings = true
+                    s.max_height_mm = 14.0
+                    s.tile_grid = 2u64
+                    s.status_is_err = false
+                    s.status_msg = "2x2 Wall Grid: splits region into 4 seamless 200mm Bambu X1C plates (400mm mural)."
+                }
+            }
+            s.map_dirty = true
+        }
         .ApplyPreset(idx) => {
             if idx < s.presets.len() {
                 let p = s.presets[idx]
@@ -641,6 +774,9 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 s.radius_m = p.radius_m.to_f32()
                 s.zoom_f = p.zoom.to_f64()
                 s.title_field.set(p.title)
+                s.use_terrain = p.use_terrain
+                s.theme_idx = p.theme_idx
+                s.product_idx = if p.use_terrain { 2u64 } else { 0u64 }
                 s.show_suggestions = false
                 s.map_dirty = true
                 if p.demo_only {
@@ -735,7 +871,26 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             if i == 2u64 {
                 s.status_is_err = false
                 s.status_msg = "Click points on the map to draw a mask polygon. Click the first dot or Finish to close."
+            } else if i == 3u64 {
+                s.status_is_err = false
+                s.status_msg = "Click anywhere on the map to drop an embossed 3D landmark pin."
             }
+        }
+        .MapPinClick { x, y } => {
+            let mw = std.f32.round(s.vp_w).to_u64()
+            let mh = std.f32.round(s.vp_h).to_u64()
+            let coord = render.screen_px_to_latlon_f(x.to_f64(), y.to_f64(), mw, mh, s.center, s.zoom_f, s.bearing_deg.to_f64())
+            s.marker_pin = .Some(coord)
+            s.map_tool_idx = 0u64
+            s.map_dirty = true
+            s.status_is_err = false
+            s.status_msg = "Landmark pin placed at ${core.fmt_fixed(coord.lat, 4u64)}, ${core.fmt_fixed(coord.lon, 4u64)}. Rebuild to emboss!"
+        }
+        .ClearPin => {
+            s.marker_pin = .None
+            s.map_dirty = true
+            s.status_is_err = false
+            s.status_msg = "Landmark pin cleared."
         }
         .MapMaskClick { x, y } => {
             let mw = std.f32.round(s.vp_w).to_u64()
@@ -915,6 +1070,17 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.view3d_dirty = true
         }
         .SetShadingMode(i) => { s.shading_idx = i; s.view3d_dirty = true }
+        .SetLightPreset(i) => {
+            s.light_idx = i
+            if s.last_hf is .Some(h) {
+                s.cached_light = .Some(render.bake_light_field(h, light_from_idx(i)))
+            }
+            s.view3d_dirty = true
+        }
+        .ToggleSemanticColors => {
+            s.semantic_colors = !s.semantic_colors
+            s.view3d_dirty = true
+        }
         .ToggleSlice => { s.slice_enabled = !s.slice_enabled; s.view3d_dirty = true }
         .SetSliceLayer(v) => {
             let clamped = std.f32.clamp(v, 1.0, s.total_layers.to_f32())
@@ -994,7 +1160,7 @@ priv fn draw_suggestions(s: StudioState, mut v: ui.View<StudioMsg>) {
             })
             let title_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
             let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-            let disp = if hit.display_name.len() > 74u64 { "${hit.display_name[0..74u64]}..." } else { hit.display_name.clone() }
+            let disp = if hit.display_name.len() > 74u64 { "${core.truncate_utf8(hit.display_name, 74u64)}..." } else { hit.display_name.clone() }
             v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, align: .Center, style: row_st }, |mut v| {
                 v.on_click(.PickSuggestion(i))
                 v.text("sn", hit.short_name, title_st)
@@ -1050,8 +1216,8 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
                 })
             }
             v.space()
-            let map_tools: [str; 3] = ["Pan", "Rotate", "Mask"]
-            ui.kit.segments(mut v, "map_tool", map_tools, s.map_tool_idx, 174.0, .Dark, |i| .SetMapTool(i))
+            let map_tools: [str; 4] = ["Pan", "Rot", "Mask", "Pin"]
+            ui.kit.segments(mut v, "map_tool", map_tools, s.map_tool_idx, 204.0, .Dark, |i| .SetMapTool(i))
             let b_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
             v.text("brg", "${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)} deg", b_st)
             if std.f32.abs(s.bearing_deg) > 0.5 {
@@ -1078,6 +1244,9 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             match ev.kind {
                 .Down { button: .Left, .. } if s.map_tool_idx == 2u64 && !ev.mods.shift && !ev.mods.opt => {
                     .Send(.MapMaskClick { x: ev.x, y: ev.y })
+                }
+                .Down { button: .Left, .. } if s.map_tool_idx == 3u64 && !ev.mods.shift && !ev.mods.opt => {
+                    .Send(.MapPinClick { x: ev.x, y: ev.y })
                 }
                 .Down { .. } => {
                     let rotate = (s.map_tool_idx == 1u64) || ev.mods.shift || ev.mods.opt
@@ -1137,7 +1306,90 @@ priv fn compact_card(
     })
 }
 
+priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    let simple_idx: u64 = match s.product_idx {
+        1u64 => 1u64
+        3u64 => 2u64
+        4u64 => 3u64
+        _ => 0u64
+    }
+    compact_card(mut v, "what_card", "1. What are you making?", if s.tile_grid == 2u64 { "400mm mural" } else { "Zero setup" }, true, |mut v| {
+        let styles: [str; 4] = ["Plaque", "Coaster", "Cutout", "2x2 Art"]
+        ui.kit.segments(mut v, "pstyle_s", styles, simple_idx, 330.0, .Dark, |i| {
+            let mapped = match i {
+                1u64 => 1u64
+                2u64 => 3u64
+                3u64 => 4u64
+                _ => 0u64
+            }
+            .ApplyProductStyle(mapped)
+        })
+        let desc = match s.product_idx {
+            1u64 => "98 mm circular road & water coaster, flat-topped and spill-ready."
+            3u64 => "Cuts the map to a city boundary or custom shape with a raised rim."
+            4u64 => "Splits your region into 4 seamless 200 mm Bambu X1C wall plates."
+            _ => "Beveled gallery plaque with embossed title, coords, and crisp detail."
+        }
+        v.text("pdesc", desc, sub_st)
+    })
+
+    compact_card(mut v, "style_s_card", "2. Size, Colors & Label", "", false, |mut v| {
+        if s.product_idx == 0u64 || s.product_idx == 3u64 {
+            v.text("szl", "Print Size (Bambu X1C 256 mm bed)", lbl_st)
+            v.row("sz_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                ui.kit.button(mut v, "s120", "120mm Desk", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 120.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(120.0))
+                ui.kit.button(mut v, "s180", "180mm Wall", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 180.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(180.0))
+                ui.kit.button(mut v, "s220", "220mm XL", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 220.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(220.0))
+            })
+        }
+        v.text("thl", "Color Palette", lbl_st)
+        let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
+        ui.kit.segments(mut v, "theme_s", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
+        studio_text_field(mut v, "title_s", "Title on Plaque", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
+        studio_text_field(mut v, "sub_s", "Subtitle (blank = GPS coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
+
+        if (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 {
+            v.row("ms_row", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                let outer_lbls: [str; 3] = ["Base", "Flat", "Cutout"]
+                ui.kit.segments(mut v, "outer_ms", outer_lbls, s.outer_mode_idx, 180.0, .Dark, |i| .SetOuterMode(i))
+                if s.draft_mask_pts.len() >= 3u64 {
+                    ui.kit.button(mut v, "m_fins", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FinishDraftMask)
+                }
+                v.space()
+                ui.kit.button(mut v, "m_clrs", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+            })
+        }
+        if s.marker_pin is .Some(pin) {
+            v.row("pin_s_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                ui.kit.badge(mut v, "p_bds", "PIN", .Warn, .Dark)
+                v.text("p_txts", "${core.fmt_fixed(pin.lat, 4u64)}, ${core.fmt_fixed(pin.lon, 4u64)}", sub_st)
+                v.space()
+                ui.kit.button(mut v, "p_clrs", "Clear Pin", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearPin)
+            })
+        }
+    })
+
+    ui.kit.callout(
+        mut v,
+        "auto_info",
+        .Info,
+        "Auto Mode is ON",
+        "Automatically detects hills vs flat cities, tunes detail for 0.4 mm nozzles, and builds a ready-to-slice Bambu X1C .3MF. Switch to Advanced anytime.",
+        .Dark,
+    )
+}
+
 priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let modes: [str; 2] = ["Simple (Auto)", "Advanced"]
+    ui.kit.segments(mut v, "ui_mode", modes, if s.advanced_ui { 1u64 } else { 0u64 }, 344.0, .Dark, |i| .SetUiMode(i))
+    if !s.advanced_ui {
+        draw_map_sidebar_simple(s, mut v)
+        return
+    }
     let t = ui.Theme.dark()
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.text) })
     let val_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(t.muted) })
@@ -1145,7 +1397,12 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
     let diam_m = s.radius_m.to_f64() * 2.0
     let scale_n = std.f64.round((diam_m * 1000.0) / std.f64.max(10.0, s.size_mm.to_f64())).to_u64()
 
-    compact_card(mut v, "area_card", "Area & Footprint", "1:$scale_n", true, |mut v| {
+    compact_card(mut v, "style_card", "Product Style", if s.tile_grid == 2u64 { "400mm mural" } else { "One-click" }, true, |mut v| {
+        let styles: [str; 5] = ["Plaque", "Coaster", "Hills", "Cutout", "2x2"]
+        ui.kit.segments(mut v, "pstyle", styles, s.product_idx, 330.0, .Dark, |i| .ApplyProductStyle(i))
+    })
+
+    compact_card(mut v, "area_card", "Area & Footprint", "1:$scale_n", false, |mut v| {
         v.row("rad_h", ui.Box { h: .Hug, gap: 2.0, align: .Center }, |mut v| {
             let rad_lbl = if s.radius_m >= 1000.0 {
                 "Radius ${core.fmt_fixed(s.radius_m.to_f64() / 1000.0, 1u64)}km"
@@ -1198,6 +1455,14 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
                 }
                 v.space()
                 ui.kit.button(mut v, "m_clr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+            })
+        }
+        if s.marker_pin is .Some(pin) {
+            v.row("pin_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                ui.kit.badge(mut v, "p_bd", "PIN", .Warn, .Dark)
+                v.text("p_txt", "${core.fmt_fixed(pin.lat, 4u64)}, ${core.fmt_fixed(pin.lon, 4u64)}", val_st)
+                v.space()
+                ui.kit.button(mut v, "p_clr", "Clear Pin", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearPin)
             })
         }
     })
@@ -1253,6 +1518,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         ui.kit.segments(mut v, "theme", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
 
         studio_text_field(mut v, "title", "Embossed Title (Rect/Round)", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
+        studio_text_field(mut v, "subtitle", "Subtitle (blank = auto coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
     })
 }
 
@@ -1275,10 +1541,12 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "front", "Front", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(2u64))
             ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CamPreset(3u64))
             let v3_tools: [str; 2] = ["Orbit", "Pan"]
-            ui.kit.segments(mut v, "v3_tool", v3_tools, s.v3_tool_idx, 128.0, .Dark, |i| .SetV3Tool(i))
+            ui.kit.segments(mut v, "v3_tool", v3_tools, s.v3_tool_idx, 114.0, .Dark, |i| .SetV3Tool(i))
+            let lights: [str; 3] = ["Studio", "Golden", "Noir"]
+            ui.kit.segments(mut v, "light", lights, s.light_idx, 168.0, .Dark, |i| .SetLightPreset(i))
             v.space()
             let modes: [str; 4] = ["Filament", "Clay", "Height", "Issues"]
-            ui.kit.segments(mut v, "mode", modes, s.shading_idx, 296.0, .Dark, |i| .SetShadingMode(i))
+            ui.kit.segments(mut v, "mode", modes, s.shading_idx, 260.0, .Dark, |i| .SetShadingMode(i))
         })
 
         let frame_st = v.style(ui.Style {
@@ -1320,7 +1588,61 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
     })
 }
 
+priv fn draw_preview_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let t = ui.Theme.dark()
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    if s.report is .Some(r) {
+        let heading = if r.passed { "Ready to Print (DFM PASS)" } else { "Check Print Warnings" }
+        let body = if s.auto_summary.len() > 0u64 {
+            s.auto_summary.clone()
+        } else {
+            "Watertight, manifold, zero overhangs, and grounded flat on z=0."
+        }
+        ui.kit.callout(mut v, "ready_box", if r.passed { .Ok } else { .Warn }, heading, body, .Dark)
+
+        compact_card(mut v, "x1c_s_card", "Bambu X1C Estimate", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 0u64)} mm", true, |mut v| {
+            if s.swap_plan is .Some(plan) {
+                let est = core.estimate_print(r, plan, s.current_profile(), s.use_terrain)
+                let hrs = est.print_minutes / 60u64
+                let mins = est.print_minutes % 60u64
+                let time_s = if hrs > 0u64 { "${hrs}h ${mins}m" } else { "${mins}m" }
+                v.row("est_s", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    ui.kit.badge(mut v, "eg", "~${core.fmt_fixed(est.filament_g, 0u64)}g PLA", .Accent, .Dark)
+                    ui.kit.badge(mut v, "et", "~$time_s", .Neutral, .Dark)
+                    ui.kit.badge(mut v, "ea", "${est.ams_slots} Colors", .Ok, .Dark)
+                })
+                v.text("tip", "Drop the .3MF into Bambu Studio, pick your spools, slice & print.", sub_st)
+                v.text("rec", est.recipe, sub_st)
+            }
+        })
+    }
+
+    if s.swap_plan is .Some(plan) {
+        compact_card(mut v, "pal_s_card", "Filament Colors", "Click to recolor", false, |mut v| {
+            let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
+            ui.kit.segments(mut v, "theme2_s", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
+            for i in 0u64..plan.bands.len() {
+                let b = plan.bands[i]
+                let sw_c = ui.Color.srgb(b.rgb.r, b.rgb.g, b.rgb.b, 1.0)
+                let sw_st = v.style(ui.Style { bg: .Some(sw_c), radius: 3.0, border_w: 1.0, border: .Some(t.border) })
+                v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.rect("sw", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_st })
+                    v.text("nm", b.name, lbl_st)
+                })
+            }
+        })
+    }
+}
+
 priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let modes: [str; 2] = ["Simple (Auto)", "Advanced"]
+    ui.kit.segments(mut v, "ui_mode_p", modes, if s.advanced_ui { 1u64 } else { 0u64 }, 344.0, .Dark, |i| .SetUiMode(i))
+    if !s.advanced_ui {
+        draw_preview_sidebar_simple(s, mut v)
+        return
+    }
     let t = ui.Theme.dark()
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
@@ -1330,10 +1652,22 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         ui.kit.callout(mut v, "warn_box", .Warn, "Note", s.build_warnings[0], .Dark)
     }
 
-    // DFM Verification Card.
+    // Bambu X1C Print Estimate & DFM Verification Card.
     if s.report is .Some(r) {
         let vol_cm3 = core.fmt_fixed(r.signed_volume_mm3 / 1000.0, 1u64)
-        compact_card(mut v, "dfm_card", "DFM Printability Check", "$vol_cm3 cm^3 | X=${r.euler_char}", true, |mut v| {
+        compact_card(mut v, "dfm_card", "X1C Print & DFM Check", "$vol_cm3 cm^3 | X=${r.euler_char}", true, |mut v| {
+            if s.swap_plan is .Some(plan) {
+                let est = core.estimate_print(r, plan, s.current_profile(), s.use_terrain)
+                let hrs = est.print_minutes / 60u64
+                let mins = est.print_minutes % 60u64
+                let time_s = if hrs > 0u64 { "${hrs}h ${mins}m" } else { "${mins}m" }
+                v.row("est_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    ui.kit.badge(mut v, "eg", "~${core.fmt_fixed(est.filament_g, 0u64)}g PLA", .Accent, .Dark)
+                    ui.kit.badge(mut v, "et", "~$time_s", .Neutral, .Dark)
+                    ui.kit.badge(mut v, "ea", "${est.ams_slots} AMS", .Ok, .Dark)
+                })
+                v.text("recipe", est.recipe, sub_st)
+            }
             dfm_row(mut v, "wt", "Watertight", r.watertight, "${r.boundary_edges} open")
             dfm_row(mut v, "mf", "2-Manifold", r.manifold_edges && r.manifold_vertices, "${r.non_manifold_edges + r.non_manifold_vertices} err")
             dfm_row(mut v, "oh", "Overhangs <= 45 deg", r.overhang_tris == 0u64, "${r.overhang_tris} tris")
@@ -1352,6 +1686,7 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "dn", "-1", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSliceLayer(-1))
             ui.kit.button(mut v, "up", "+1", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSliceLayer(1))
             v.space()
+            ui.kit.button(mut v, "col_m", if s.semantic_colors { "AMS" } else { "Z-Swap" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ToggleSemanticColors)
             ui.kit.switch(mut v, "wf", "Wire", s.show_wireframe, .ToggleWireframe, .Dark)
         })
         let max_l = std.f32.max(2.0, s.total_layers.to_f32())
@@ -1389,10 +1724,15 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
 }
 
 priv fn draw_preview_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
-    compact_card(mut v, "exp_card", "Export for Bambu / Slicer", "Multi-color .3MF or .STL", false, |mut v| {
-        studio_text_field(mut v, "out_path", "Output filename (.3mf / .stl)", s.export_field.clone(), .Export, move .Export3mf, |move c| .ExportEdit(move c))
+    let is_grid = s.tile_grid == 2u64
+    let hdr_sub = if is_grid { "4x 200mm plates" } else { "Compressed .3MF / .STL" }
+    compact_card(mut v, "exp_card", "Export for Bambu / Slicer", hdr_sub, false, |mut v| {
+        let primary_lbl = if is_grid { "Export 2x2 .3MF Grid" } else { "Export .3MF (AMS)" }
+        let submit_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
+        let btn_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
+        studio_text_field(mut v, "out_path", "Output filename (.3mf / .stl)", s.export_field.clone(), .Export, move submit_msg, |move c| .ExportEdit(move c))
         v.row("exp_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "save3mf", "Export .3MF (AMS)", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, .Export3mf)
+            ui.kit.button(mut v, "save3mf", primary_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, move btn_msg)
             ui.kit.button(mut v, "save", "STL", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .ExportStl)
         })
         if s.export_msg.len() > 0u64 {
@@ -1487,7 +1827,7 @@ priv fn export_3mf_sync(mut s: StudioState) needs { std.sys.Fs } {
     let bytes: Vec<u8> = []
     if s.last_hf is .Some(hf_ref) {
         if s.swap_plan is .Some(plan_ref) {
-            bytes = core.encode_3mf_multicolor(hf_ref, plan_ref, s.model_name)
+            bytes = core.encode_3mf_multicolor_ex(hf_ref, plan_ref, s.model_name, s.use_terrain)
         } else {
             s.export_msg = "Build a map (not an imported STL) to export multi-color .3MF."
             return
@@ -1502,6 +1842,52 @@ priv fn export_3mf_sync(mut s: StudioState) needs { std.sys.Fs } {
         return
     } }
     s.export_msg = "Saved $out_path ($kb KB) ready for Bambu Studio AMS."
+}
+
+priv fn export_tile_grid_sync(mut s: StudioState) needs { std.sys.Fs } {
+    if !s.has_model {
+        s.export_msg = "Build a 3D map first."
+        return
+    }
+    let raw = s.export_field.value.trim()
+    let stem = if raw.len() > 0u64 {
+        let base = swap_ext(raw, "")
+        if base.len() > 0u64 { base } else { slugify_filename(s.model_name) }
+    } else {
+        slugify_filename(s.model_name)
+    }
+    let map = if s.cached_osm is .Some(m) {
+        m.clone()
+    } else {
+        core.sample_demo_map(s.center)
+    }
+    let base_cfg = s.current_config()
+    let tv: Option<view core.TerrainGrid> = if s.cached_terrain is .Some(tg) { .Some(tg) } else { .None }
+    let total_kb: u64 = 0u64
+    for row in 0u64..2u64 {
+        for col in 0u64..2u64 {
+            let (sc, sr) = core.tile_sub_center(base_cfg.center, base_cfg.radius_m, base_cfg.bearing_deg, row, col, 2u64)
+            let tcfg = core.BuildConfig {
+                center: sc
+                radius_m: sr
+                shape: .Rect
+                show_frame: false
+                title: ""
+                ..base_cfg.clone()
+            }
+            let (hf, plan, _) = core.build_heightfield_with_terrain(map, tv, tcfg)
+            let _ = core.sanitize_heightfield(mut hf, tcfg.profile)
+            let tname = "${s.model_name} R${row + 1u64}C${col + 1u64}"
+            let bytes = core.encode_3mf_multicolor_ex(hf, plan, tname, tcfg.use_terrain)
+            let tpath = "${stem}_r${row + 1u64}c${col + 1u64}.3mf"
+            std.sys.Fs.write(tpath, bytes) catch { e => {
+                s.export_msg = "Tile save failed ($tpath): $e"
+                return
+            } }
+            total_kb = total_kb + (bytes.len() / 1024u64)
+        }
+    }
+    s.export_msg = "Saved 4 plates: ${stem}_r1c1..r2c2.3mf ($total_kb KB total)."
 }
 
 priv fn export_stl_sync(mut s: StudioState) needs { std.sys.Fs } {
@@ -1562,7 +1948,7 @@ priv fn run_job_worker(
                 }
                 let _ = tx.try_send(.SearchResults { seq, query, hits: move res, err: "" })
             }
-            .Build { seq, cfg, label, use_demo, cached_osm, osm_key } => {
+            .Build { seq, cfg, label, use_demo, auto_mode, is_coaster, cached_osm, osm_key } => {
                 let from_cache = false
                 let map_opt: Option<core.OsmMap> = if use_demo {
                     .Some(core.sample_demo_map(cfg.center))
@@ -1574,15 +1960,15 @@ priv fn run_job_worker(
                         mapdata.fetch_osm_map(cfg.center, cfg.radius_m, mapdata.FetchOpts.default())?
                     } catch {
                         mapdata.MapIoError.Network { msg } => {
-                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map network error: ${err_msg_map(msg)}" })
+                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "Map network error: ${err_msg_map(msg)}" })
                             continue
                         }
                         mapdata.MapIoError.RateLimited { msg } => {
-                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Overpass busy: ${err_msg_map(msg)}" })
+                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "Overpass busy: ${err_msg_map(msg)}" })
                             continue
                         }
                         _ => {
-                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map fetch failed. Try a smaller radius or Build Offline Demo." })
+                            let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "Map fetch failed. Try a smaller radius or Build Offline Demo." })
                             continue
                         }
                     }
@@ -1592,29 +1978,52 @@ priv fn run_job_worker(
                 }
                 let .Some(osm_map) = move map_opt else { continue }
                 if osm_map.is_empty() {
-                    let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "No buildings or roads found here. Try zooming out or another city." })
+                    let _ = tx.try_send(.BuildDone { seq, label, hf: .None, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, terrain: .None, used_terrain: false, auto_note: "", from_cache: false, err: "No buildings or roads found here. Try zooming out or another city." })
                     continue
                 }
+                let tuned = cfg.clone()
+                let auto_note = ""
+                if auto_mode {
+                    let (tc, tsummary) = core.auto_tune_config(cfg, osm_map)
+                    tuned = move tc
+                    auto_note = "Auto: $tsummary"
+                }
                 let extra_warn = ""
-                let terrain_opt: Option<core.TerrainGrid> = if cfg.use_terrain && !use_demo {
+                let need_dem = !use_demo && !is_coaster && (tuned.use_terrain || auto_mode)
+                let terrain_opt: Option<core.TerrainGrid> = if need_dem {
                     try {
-                        .Some(mapdata.fetch_terrain_grid(cfg.center, cfg.radius_m, mapdata.FetchOpts.default())?)
+                        .Some(mapdata.fetch_terrain_grid(tuned.center, tuned.radius_m, mapdata.FetchOpts.default())?)
                     } catch {
                         _ => {
-                            extra_warn = "Elevation tiles unavailable; built flat terrain instead."
+                            if tuned.use_terrain {
+                                extra_warn = "Elevation tiles unavailable; built flat terrain instead."
+                            }
                             .None
                         }
                     }
                 } else {
                     .None
                 }
+                if auto_mode && !use_demo && !is_coaster {
+                    if terrain_opt is .Some(tg) {
+                        let span_m = core.terrain_relief_span_m(tg, tuned.center, tuned.radius_m)
+                        if span_m >= 45.0 {
+                            tuned.use_terrain = true
+                            tuned.max_height_mm = std.f64.max(tuned.max_height_mm, 16.0)
+                            auto_note = "Auto: ${core.fmt_fixed(span_m, 0u64)}m hills -> terraced terrain + AMS colors"
+                        } else {
+                            tuned.use_terrain = false
+                            auto_note = "Auto: flat city -> crisp plaque (3 AMS swaps)"
+                        }
+                    }
+                }
                 let tv: Option<view core.TerrainGrid> = if terrain_opt is .Some(t) { .Some(t) } else { .None }
-                let (hf, plan, warnings) = core.build_heightfield_with_terrain(osm_map, tv, cfg)
+                let (hf, plan, warnings) = core.build_heightfield_with_terrain(osm_map, tv, tuned)
                 if extra_warn.len() > 0u64 { warnings.push(extra_warn) }
-                let _ = core.sanitize_heightfield(mut hf, cfg.profile)
+                let _ = core.sanitize_heightfield(mut hf, tuned.profile)
                 let mesh = core.mesh_heightfield(hf)
-                let report = core.verify_mesh(mesh, cfg.profile)
-                let _ = tx.try_send(.BuildDone { seq, label, hf: .Some(move hf), mesh: move mesh, report: move report, plan: move plan, warnings: move warnings, osm_map: move osm_map, osm_key, from_cache, err: "" })
+                let report = core.verify_mesh(mesh, tuned.profile)
+                let _ = tx.try_send(.BuildDone { seq, label, hf: .Some(move hf), mesh: move mesh, report: move report, plan: move plan, warnings: move warnings, osm_map: move osm_map, osm_key, terrain: move terrain_opt, used_terrain: tuned.use_terrain, auto_note, from_cache, err: "" })
             }
         }
     }
@@ -1795,7 +2204,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                         } else {
                             "Fetching OpenStreetMap data & building $lbl..."
                         }
-                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: false, cached_osm: move cached, osm_key: key })
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: false, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, cached_osm: move cached, osm_key: key })
                         need_repaint = true
                     }
                 }
@@ -1807,7 +2216,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                         let lbl = if state.title_field.value.trim().len() > 0u64 { state.title_field.value.clone() } else { "DEMO CITY" }
                         state.status_is_err = false
                         state.status_msg = "Building offline demo city..."
-                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: true, cached_osm: .None, osm_key: "" })
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: true, auto_mode: state.auto_mode, is_coaster: state.product_idx == 1u64, cached_osm: .None, osm_key: "" })
                         need_repaint = true
                     }
                 }
@@ -1817,6 +2226,10 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                 }
                 .Export3mf => {
                     export_3mf_sync(mut state)
+                    need_repaint = true
+                }
+                .ExportTileGrid => {
+                    export_tile_grid_sync(mut state)
                     need_repaint = true
                 }
             }
@@ -1852,7 +2265,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                     need_repaint = true
                                 }
                             }
-                            .BuildDone { seq, label, hf, mesh, report, plan, warnings, osm_map, osm_key, from_cache, err } => {
+                            .BuildDone { seq, label, hf, mesh, report, plan, warnings, osm_map, osm_key, terrain, used_terrain, auto_note, from_cache, err } => {
                                 if seq == state.build_seq {
                                     state.building = false
                                     if err.len() > 0u64 {
@@ -1865,6 +2278,12 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                             state.cached_osm = .Some(move osm_map)
                                             state.cached_osm_key = osm_key
                                         }
+                                        state.cached_terrain = move terrain
+                                        if state.auto_mode {
+                                            state.use_terrain = used_terrain
+                                            state.semantic_colors = true
+                                        }
+                                        state.auto_summary = auto_note
                                         state.apply_built_model(label, move hf, move mesh, move report, .Some(move plan), move warnings)
                                         state.status_is_err = !passed
                                         state.status_msg = if passed {

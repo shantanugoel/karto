@@ -1,0 +1,172 @@
+namespace render
+
+/// Studio lighting preset controlling sun angle, shadow length, backdrop, and tint.
+@derive(Copy, Eq, Show)
+pub enum LightPreset {
+    Studio
+    Golden
+    Noir
+}
+
+pub fn LightPreset.label(p: LightPreset) -> str {
+    match p {
+        .Studio => "Studio"
+        .Golden => "Golden"
+        .Noir => "Noir"
+    }
+}
+
+/// Precomputed key light direction (towards light), key/fill RGB tints, and backdrop gradient.
+pub struct LightParams {
+    pub l1: math.Vec3
+    pub l2: math.Vec3
+    pub key_strength: f32
+    pub key_tint: (f32, f32, f32)
+    pub fill_tint: (f32, f32, f32)
+    pub bg_top: (f32, f32, f32)
+    pub bg_bot: (f32, f32, f32)
+}
+
+pub fn light_params(preset: LightPreset) -> LightParams {
+    match preset {
+        .Studio => LightParams {
+            l1: math.Vec3.new(-0.62, 0.44, 0.65).normalize_or_zero()
+            l2: math.Vec3.new(0.68, -0.52, 0.42).normalize_or_zero()
+            key_strength: 0.74
+            key_tint: (1.03, 1.00, 0.96)
+            fill_tint: (0.86, 0.92, 1.04)
+            bg_top: (18.0, 22.0, 30.0)
+            bg_bot: (30.0, 36.0, 48.0)
+        }
+        .Golden => LightParams {
+            l1: math.Vec3.new(-0.82, 0.32, 0.47).normalize_or_zero()
+            l2: math.Vec3.new(0.62, -0.58, 0.38).normalize_or_zero()
+            key_strength: 0.88
+            key_tint: (1.18, 0.90, 0.64)
+            fill_tint: (0.64, 0.74, 0.98)
+            bg_top: (22.0, 19.0, 28.0)
+            bg_bot: (42.0, 31.0, 38.0)
+        }
+        .Noir => LightParams {
+            l1: math.Vec3.new(-0.48, 0.68, 0.55).normalize_or_zero()
+            l2: math.Vec3.new(0.54, -0.60, 0.32).normalize_or_zero()
+            key_strength: 0.92
+            key_tint: (1.14, 1.12, 1.08)
+            fill_tint: (0.48, 0.54, 0.68)
+            bg_top: (10.0, 12.0, 16.0)
+            bg_bot: (20.0, 23.0, 30.0)
+        }
+    }
+}
+
+/// Baked 2.5D ambient occlusion and soft cast directional sun-shadow buffers for a heightfield.
+pub struct LightField {
+    pub width: u64
+    pub height: u64
+    pub cell_mm: f32
+    pub ao: Vec<f32>
+    pub sun: Vec<f32>
+}
+
+/// Bakes contact ambient occlusion and directional sun shadows directly from `hf.layers`.
+pub fn bake_light_field(hf: core.Heightfield, preset: LightPreset) -> LightField {
+    let w = hf.width
+    let h = hf.height
+    let n = w * h
+    let cell = std.f32.max(0.05, hf.cell_mm.to_f32())
+    let lh = hf.layer_height_mm.to_f32()
+    let ao = Vec.filled<f32>(n, 1.0)
+    let raw_sun = Vec.filled<f32>(n, 1.0)
+    if w == 0u64 || h == 0u64 {
+        return LightField { width: w, height: h, cell_mm: cell, ao: move ao, sun: move raw_sun }
+    }
+
+    let lp = light_params(preset)
+    let horiz = std.f32.max(0.01, std.f32.sqrt(lp.l1.x * lp.l1.x + lp.l1.y * lp.l1.y))
+    let sdx = lp.l1.x / horiz
+    let sdy = lp.l1.y / horiz
+    let sun_tan = lp.l1.z / horiz
+
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let ao_dirs: [(f32, f32); 8] = [
+        (1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071),
+        (-1.0, 0.0), (-0.7071, -0.7071), (0.0, -1.0), (0.7071, -0.7071),
+    ]
+    let ao_radii: [f32; 4] = [1.0, 2.0, 4.0, 7.0]
+    let sun_steps: [f32; 12] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 15.0, 18.0, 22.0, 26.0]
+
+    for y in 0u64..h {
+        let row = y * w
+        let yf = y.to_f32()
+        for x in 0u64..w {
+            let idx = row + x
+            let h0_u = hf.layers[idx]
+            if h0_u == 0u16 { continue }
+            let h0 = h0_u.to_f32() * lh
+            let xf = x.to_f32()
+
+            // Horizon-based contact ambient occlusion across 8 compass directions.
+            let occ_sum: f32 = 0.0
+            for d in ao_dirs {
+                let max_s: f32 = 0.0
+                for r in ao_radii {
+                    let nx = std.f32.round(xf + d.0 * r).to_i64()
+                    let ny = std.f32.round(yf + d.1 * r).to_i64()
+                    if nx < 0 || ny < 0 || nx >= wi || ny >= hi { continue }
+                    let nh = hf.layers[ny.to_u64() * w + nx.to_u64()].to_f32() * lh
+                    if nh > h0 {
+                        let slope = (nh - h0) / (r * cell)
+                        if slope > max_s { max_s = slope }
+                    }
+                }
+                if max_s > 0.0 {
+                    occ_sum = occ_sum + (max_s / std.f32.sqrt(1.0 + max_s * max_s))
+                }
+            }
+            let occ = occ_sum * 0.125
+            ao[idx] = std.f32.clamp(1.0 - occ * 0.72, 0.36, 1.0)
+
+            // Directional raymarch towards key light for crisp cast building shadows.
+            let lit: f32 = 1.0
+            for step in sun_steps {
+                let nx = std.f32.round(xf + sdx * step).to_i64()
+                let ny = std.f32.round(yf + sdy * step).to_i64()
+                if nx < 0 || ny < 0 || nx >= wi || ny >= hi { break }
+                let nh = hf.layers[ny.to_u64() * w + nx.to_u64()].to_f32() * lh
+                if nh > h0 + step * cell * sun_tan + 0.05 {
+                    lit = 0.0
+                    break
+                }
+            }
+            raw_sun[idx] = lit
+        }
+    }
+
+    // Soft 3x3 box filter on cast shadow mask to remove harsh pixel aliasing.
+    let soft_sun = raw_sun.clone()
+    if w >= 3u64 && h >= 3u64 {
+        for y in 1u64..(h - 1u64) {
+            let row = y * w
+            for x in 1u64..(w - 1u64) {
+                let idx = row + x
+                if hf.layers[idx] == 0u16 { continue }
+                let sum = raw_sun[idx - w - 1u64] + raw_sun[idx - w] + raw_sun[idx - w + 1u64]
+                    + raw_sun[idx - 1u64] + raw_sun[idx] * 2.0 + raw_sun[idx + 1u64]
+                    + raw_sun[idx + w - 1u64] + raw_sun[idx + w] + raw_sun[idx + w + 1u64]
+                soft_sun[idx] = sum * 0.1
+            }
+        }
+    }
+
+    LightField { width: w, height: h, cell_mm: cell, ao: move ao, sun: move soft_sun }
+}
+
+/// Samples `(ao, sun)` at world millimeter coordinate `(wx, wy)`.
+pub fn LightField.sample(lf: LightField, wx: f32, wy: f32) -> (f32, f32) {
+    if lf.width == 0u64 || lf.height == 0u64 { return (1.0, 1.0) }
+    let xi = std.num.clamp<i64>(std.f32.floor(wx / lf.cell_mm).to_i64(), 0, lf.width.to_i64() - 1).to_u64()
+    let yi = std.num.clamp<i64>(std.f32.floor(wy / lf.cell_mm).to_i64(), 0, lf.height.to_i64() - 1).to_u64()
+    let idx = yi * lf.width + xi
+    (lf.ao[idx], lf.sun[idx])
+}

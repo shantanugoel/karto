@@ -10,17 +10,20 @@ pub struct LocationPreset {
     pub radius_m: f64
     pub zoom: u32
     pub demo_only: bool
+    pub use_terrain: bool = false
+    pub theme_idx: u64 = 0u64
 }
 
 pub fn default_presets() -> Vec<LocationPreset> {
     [
-        LocationPreset { name: "Shibuya", title: "SHIBUYA", lat: 35.6595, lon: 139.7005, radius_m: 380.0, zoom: 15u32, demo_only: false },
-        LocationPreset { name: "NYC", title: "MIDTOWN NYC", lat: 40.7580, lon: -73.9855, radius_m: 420.0, zoom: 15u32, demo_only: false },
-        LocationPreset { name: "Paris", title: "PARIS", lat: 48.8584, lon: 2.2945, radius_m: 480.0, zoom: 15u32, demo_only: false },
-        LocationPreset { name: "Venice", title: "VENICE", lat: 45.4342, lon: 12.3388, radius_m: 400.0, zoom: 15u32, demo_only: false },
-        LocationPreset { name: "Barcelona", title: "EIXAMPLE", lat: 41.3917, lon: 2.1649, radius_m: 420.0, zoom: 15u32, demo_only: false },
-        LocationPreset { name: "SF", title: "SAN FRANCISCO", lat: 37.7897, lon: -122.4014, radius_m: 420.0, zoom: 15u32, demo_only: false },
-        LocationPreset { name: "Demo", title: "DEMO CITY", lat: 40.7580, lon: -73.9855, radius_m: 420.0, zoom: 15u32, demo_only: true },
+        LocationPreset { name: "Shibuya", title: "SHIBUYA", lat: 35.6595, lon: 139.7005, radius_m: 380.0, zoom: 15u32, demo_only: false, use_terrain: false, theme_idx: 0u64 },
+        LocationPreset { name: "NYC", title: "MIDTOWN NYC", lat: 40.7580, lon: -73.9855, radius_m: 420.0, zoom: 15u32, demo_only: false, use_terrain: false, theme_idx: 1u64 },
+        LocationPreset { name: "SF Hills", title: "SAN FRANCISCO", lat: 37.7897, lon: -122.4014, radius_m: 1100.0, zoom: 14u32, demo_only: false, use_terrain: true, theme_idx: 0u64 },
+        LocationPreset { name: "Bengaluru", title: "BENGALURU", lat: 12.9716, lon: 77.5946, radius_m: 900.0, zoom: 14u32, demo_only: false, use_terrain: false, theme_idx: 1u64 },
+        LocationPreset { name: "Paris", title: "PARIS", lat: 48.8584, lon: 2.2945, radius_m: 480.0, zoom: 15u32, demo_only: false, use_terrain: false, theme_idx: 0u64 },
+        LocationPreset { name: "Venice", title: "VENICE", lat: 45.4342, lon: 12.3388, radius_m: 400.0, zoom: 15u32, demo_only: false, use_terrain: false, theme_idx: 2u64 },
+        LocationPreset { name: "Barcelona", title: "EIXAMPLE", lat: 41.3917, lon: 2.1649, radius_m: 420.0, zoom: 15u32, demo_only: false, use_terrain: false, theme_idx: 1u64 },
+        LocationPreset { name: "Demo", title: "DEMO CITY", lat: 40.7580, lon: -73.9855, radius_m: 420.0, zoom: 15u32, demo_only: true, use_terrain: false, theme_idx: 0u64 },
     ]
 }
 

@@ -315,7 +315,8 @@ pub fn build_heightfield_with_terrain(
 
     let is_rect_like = (cfg.shape is .Rect) || (cfg.shape is .Rounded)
     let want_title = !cutout_mode && cfg.title.trim().len() > 0 && is_rect_like && cfg.show_frame
-    let want_coords = want_title && cfg.show_coords && actual_size >= 90.0
+    let has_custom_sub = cfg.subtitle.trim().len() > 0u64
+    let want_coords = want_title && (has_custom_sub || (cfg.show_coords && actual_size >= 90.0))
     let banner_h_mm = if want_coords {
         std.f64.clamp(actual_size * 0.145, 11.5, 17.5)
     } else if want_title {
@@ -633,21 +634,26 @@ pub fn build_heightfield_with_terrain(
             let min_elev: f64 = 1e9
             let max_elev: f64 = -1e9
             let wk = FeatureKind.Water.to_u8()
-            for y in 0u64..dim {
-                let py = (y.to_f64() + 0.5) * cell_mm
-                let ry = (py - cy_mm) * inv_scale
-                let row = y * dim
-                for x in 0u64..dim {
-                    let idx = row + x
-                    if !mask_inner[idx] || hf.kinds[idx] == wk { continue }
-                    let px = (x.to_f64() + 0.5) * cell_mm
-                    let rx = (px - cx_mm) * inv_scale
-                    let east = rx * cs + ry * sn
-                    let north = -rx * sn + ry * cs
-                    let coord = unproject_m(cfg.center, east, north)
-                    if tg.sample_m(coord) is .Some(ev) {
-                        if ev < min_elev { min_elev = ev }
-                        if ev > max_elev { max_elev = ev }
+            if cfg.terrain_elev_override is .Some(ov) {
+                min_elev = ov.0
+                max_elev = ov.1
+            } else {
+                for y in 0u64..dim {
+                    let py = (y.to_f64() + 0.5) * cell_mm
+                    let ry = (py - cy_mm) * inv_scale
+                    let row = y * dim
+                    for x in 0u64..dim {
+                        let idx = row + x
+                        if !mask_inner[idx] || hf.kinds[idx] == wk { continue }
+                        let px = (x.to_f64() + 0.5) * cell_mm
+                        let rx = (px - cx_mm) * inv_scale
+                        let east = rx * cs + ry * sn
+                        let north = -rx * sn + ry * cs
+                        let coord = unproject_m(cfg.center, east, north)
+                        if tg.sample_m(coord) is .Some(ev) {
+                            if ev < min_elev { min_elev = ev }
+                            if ev > max_elev { max_elev = ev }
+                        }
                     }
                 }
             }
@@ -656,6 +662,8 @@ pub fn build_heightfield_with_terrain(
                 let max_t_mm = std.f64.clamp(cfg.max_height_mm * 0.48, 3.0, 12.0)
                 let exag = std.f64.clamp(cfg.terrain_exaggeration, 0.5, 5.0)
                 let t_scale = std.f64.min(scale_mm_per_m * exag, max_t_mm / elev_span)
+                let step = std.num.max<u16>(1u16, cfg.terrain_step_layers)
+                let half_step = step / 2u16
                 let t_cap = max_bldg_l + mm_to_layers(max_t_mm, lh)
                 for y in 0u64..dim {
                     let py = (y.to_f64() + 0.5) * cell_mm
@@ -671,13 +679,32 @@ pub fn build_heightfield_with_terrain(
                         let coord = unproject_m(cfg.center, east, north)
                         if tg.sample_m(coord) is .Some(ev) {
                             let extra_mm = std.f64.max(0.0, ev - min_elev) * t_scale
-                            let extra_l = mm_to_layers(extra_mm, lh)
+                            let raw_l = mm_to_layers(extra_mm, lh)
+                            let extra_l = if step > 1u16 { ((raw_l + half_step) / step) * step } else { raw_l }
                             let next_l = hf.layers[idx] + extra_l
                             hf.layers[idx] = std.num.min<u16>(next_l, t_cap)
                         }
                     }
                 }
             }
+        }
+    }
+
+    // 4c. Optional embossed landmark beacon pin (Home / Proposal / Finish spot).
+    if cfg.marker_pin is .Some(pin) {
+        let (prx, pry) = project_rotated_m(cfg.center, pin, cfg.bearing_deg)
+        let pin_x = ox + map_w * 0.5 + prx * scale_mm_per_m
+        let pin_y = oy + map_h * 0.5 + pry * scale_mm_per_m
+        let pxi = std.f64.clamp(std.f64.floor(pin_x / cell_mm), 0.0, (dim - 1u64).to_f64()).to_u64()
+        let pyi = std.f64.clamp(std.f64.floor(pin_y / cell_mm), 0.0, (dim - 1u64).to_f64()).to_u64()
+        if mask_inner[pyi * dim + pxi] {
+            let base_l = hf.layers[pyi * dim + pxi]
+            let outer_r = std.f64.max(cfg.profile.min_feature_mm * 2.2, actual_size * 0.018)
+            let inner_r = std.f64.max(cfg.profile.min_feature_mm * 1.1, actual_size * 0.009)
+            let collar_l = std.num.min<u16>(base_l + rel * 2u16, max_bldg_l + rel)
+            let spire_l = std.num.min<u16>(std.num.max<u16>(max_bldg_l, base_l + rel * 4u16), max_bldg_l + rel * 2u16)
+            rasterize_segment(mut hf, mask_inner.view_of(), pin_x, pin_y, pin_x, pin_y, outer_r, collar_l, .Label, true)
+            rasterize_segment(mut hf, mask_inner.view_of(), pin_x, pin_y, pin_x, pin_y, inner_r, spire_l, .Label, true)
         }
     }
 
@@ -711,10 +738,14 @@ pub fn build_heightfield_with_terrain(
             warnings.push("Title could not fit at printable stroke size; omitted.")
         }
         if want_coords {
-            let lat_hem = if cfg.center.lat >= 0.0 { "N" } else { "S" }
-            let lon_hem = if cfg.center.lon >= 0.0 { "E" } else { "W" }
-            let coords_s = "${fmt_fixed(std.f64.abs(cfg.center.lat), 3u64)} $lat_hem  ${fmt_fixed(std.f64.abs(cfg.center.lon), 3u64)} $lon_hem"
-            if layout_subtitle(coords_s, avail_w, banner_h_mm * 0.34, cfg.profile.min_feature_mm * 0.70) is .Some(sub) {
+            let sub_txt = if has_custom_sub {
+                cfg.subtitle.trim().clone()
+            } else {
+                let lat_hem = if cfg.center.lat >= 0.0 { "N" } else { "S" }
+                let lon_hem = if cfg.center.lon >= 0.0 { "E" } else { "W" }
+                "${fmt_fixed(std.f64.abs(cfg.center.lat), 3u64)} $lat_hem  ${fmt_fixed(std.f64.abs(cfg.center.lon), 3u64)} $lon_hem"
+            }
+            if layout_subtitle(sub_txt, avail_w, banner_h_mm * 0.34, cfg.profile.min_feature_mm * 0.70) is .Some(sub) {
                 let sx = (actual_size - sub.width_mm) * 0.5
                 let sy = frame_mm + (banner_h_mm * 0.42 - sub.height_mm) * 0.5
                 let ssr = std.f64.max(sub.stroke_mm * 0.5, cell_mm * 0.55)

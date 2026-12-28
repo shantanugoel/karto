@@ -115,3 +115,21 @@ pub fn zoom_for_radius_f(lat: f64, radius_m: f64, view_min_px: f64) -> f64 {
 pub fn zoom_for_radius(lat: f64, radius_m: f64, view_min_px: f64) -> u32 {
     std.f64.round(zoom_for_radius_f(lat, radius_m, view_min_px)).to_u32()
 }
+
+/// Returns `(sub_center, sub_radius_m)` for cell `(row, col)` of an `n x n` seamless wall-art tile grid.
+/// `row = 0` is the top (map-north) row and `col = 0` is the left (map-west) column.
+pub fn tile_sub_center(center: GeoCoord, radius_m: f64, bearing_deg: f64, row: u64, col: u64, grid_n: u64) -> (GeoCoord, f64) {
+    if grid_n <= 1u64 {
+        return (center, radius_m)
+    }
+    let nf = grid_n.to_f64()
+    let sub_r = radius_m / nf
+    let ox = (col.to_f64() - (nf - 1.0) * 0.5) * (2.0 * sub_r)
+    let oy = ((nf - 1.0) * 0.5 - row.to_f64()) * (2.0 * sub_r)
+    let rad = bearing_deg * DEG_TO_RAD
+    let cs = std.f64.cos(rad)
+    let sn = std.f64.sin(rad)
+    let east = ox * cs + oy * sn
+    let north = -ox * sn + oy * cs
+    (unproject_m(center, east, north), sub_r)
+}
