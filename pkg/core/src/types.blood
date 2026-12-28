@@ -237,6 +237,7 @@ pub struct BuildConfig {
     pub show_frame: bool = true
     pub building_scale: f64 = 1.0
     pub max_height_mm: f64 = 14.0
+    pub bearing_deg: f64 = 0.0
     pub title: str = ""
     pub profile: PrinterProfile = PrinterProfile {}
     pub theme: ColorTheme = .ClassicCarto
@@ -264,6 +265,9 @@ pub fn BuildConfig.validate(cfg: BuildConfig) fails { CoreError } {
     if !std.f64.is_finite(cfg.max_height_mm) || cfg.max_height_mm < 4.0 || cfg.max_height_mm > 120.0 {
         fail CoreError.InvalidConfig { msg: "max_height_mm must be between 4 and 120" }
     }
+    if !std.f64.is_finite(cfg.bearing_deg) {
+        fail CoreError.InvalidConfig { msg: "bearing_deg must be finite" }
+    }
 }
 
 /// One contiguous Z elevation band corresponding to a single filament color.
@@ -287,14 +291,13 @@ pub struct LayerSwapPlan {
 
 /// Recolors every band in `plan` to match `theme` without rebuilding 3D geometry.
 pub fn LayerSwapPlan.recolor(mut plan: LayerSwapPlan, theme: ColorTheme) {
-    let (c_water, c_land, c_park, c_road, c_bldg, c_frame) = theme.band_colors()
+    let (c_water, c_land, c_park, _, c_bldg, c_frame) = theme.band_colors()
     for i in 0u64..plan.bands.len() {
         let rgb = match i {
             0u64 => c_water
             1u64 => c_land
             2u64 => c_park
-            3u64 => c_road
-            4u64 => c_frame
+            3u64 => c_frame
             _ => c_bldg
         }
         plan.bands[i].rgb = rgb

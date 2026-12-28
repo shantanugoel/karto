@@ -102,6 +102,40 @@ test "large radius, 5 shapes, frame toggle, and smooth trackpad wheel zoom" {
     assert st.zoom == z0 + 1u32
 }
 
+test "3D pan tool, map bearing rotation, rotated pan drag, and finer detail presets" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    let orig_t = st.cam.target
+    studio_on_pure(mut st, .SetV3Tool(1u64))
+    assert st.v3_tool_idx == 1u64
+    studio_on_pure(mut st, .View3dPointerDown { x: 100.0, y: 100.0, pan: true })
+    studio_on_pure(mut st, .View3dPointerMove { x: 150.0, y: 120.0 })
+    studio_on_pure(mut st, .View3dPointerUp)
+    assert st.cam.target.x != orig_t.x || st.cam.target.y != orig_t.y || st.cam.target.z != orig_t.z
+
+    studio_on_pure(mut st, .SetMapTool(1u64))
+    assert st.map_tool_idx == 1u64
+    studio_on_pure(mut st, .SetBearing(90.0))
+    assert std.f32.abs(st.bearing_deg - 90.0) < 0.01
+    studio_on_pure(mut st, .StepBearing(100.0))
+    assert std.f32.abs(st.bearing_deg - (-170.0)) < 0.01
+    studio_on_pure(mut st, .ResetBearing)
+    assert st.bearing_deg == 0.0
+
+    // At +90 deg CCW, North points LEFT on screen, so dragging right brings North into the center (higher lat).
+    studio_on_pure(mut st, .SetBearing(90.0))
+    let c0 = st.center
+    studio_on_pure(mut st, .MapPointerDown { x: 200.0, y: 200.0, rotate: false })
+    studio_on_pure(mut st, .MapPointerMove { x: 240.0, y: 200.0 })
+    studio_on_pure(mut st, .MapPointerUp)
+    assert st.center.lat > c0.lat
+    assert std.f64.abs(st.center.lon - c0.lon) < 1e-4
+
+    // Finer detail cell presets.
+    assert std.f64.abs(detail_cell_mm(0u64) - 0.42) < 1e-6
+    assert std.f64.abs(detail_cell_mm(1u64) - 0.26) < 1e-6
+    assert std.f64.abs(detail_cell_mm(2u64) - 0.18) < 1e-6
+}
+
 test "slugify_filename creates clean STL stems" {
     assert slugify_filename("Shibuya, Tokyo!") == "shibuya_tokyo"
     assert slugify_filename("   ") == "map_plaque"

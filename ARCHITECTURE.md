@@ -17,9 +17,9 @@ Blood's `caps` manifest rules enforce a strict separation between pure geometry/
 
 Direct extrusion of raw OpenStreetMap polygons produces self-intersections, sliver walls, and T-junctions. Instead, `pkg/core` builds geometry on a quantized 2.5D integer-layer heightfield:
 
-1. **Projection (`projection.blood`)**: Maps WGS84 coordinates onto a local tangent plane centered at the plaque midpoint, scaled to millimeters inside the inner map area (`+X` East, `+Y` North, `+Z` Up).
-2. **Layer Quantization (`heightfield.blood`)**: Every cell `(x, y)` stores an exact `u16` layer count (`layer * layer_height_mm`). Feature classes sit on crisp, non-overlapping Z bands for predictable single-extruder filament swaps:
-   - Water / Base (`>= min_base_mm`) -> Land -> Parks -> Roads -> Buildings (scaled from OSM `height` / `building:levels` and aspect-clamped) -> Raised Frame -> Embossed Title Label.
+1. **Projection (`projection.blood`)**: Maps WGS84 coordinates onto a local tangent plane centered at the plaque midpoint, optionally rotated CCW by `bearing_deg` (for example `+29` for Manhattan), and scaled to millimeters inside the inner map area (`+X` right, `+Y` up, `+Z` up).
+2. **Layer Quantization (`heightfield.blood`)**: Every cell `(x, y)` stores an exact `u16` layer count (`layer * layer_height_mm`). Feature classes sit on 5 crisp, non-overlapping Z bands for predictable single-extruder filament swaps:
+   - `Water / Base` (`>= min_base_mm`) -> `Land` -> `Parks` -> `Roads & Frame` -> `Buildings & Title` (every building and embossed title stroke sits strictly above the dark roads/frame band).
    - Linear features (roads, waterways) and built-in stroke font glyphs (`font.blood`) are capsule-rasterized at `>= min_feature_mm` (default `max(2 * nozzle_mm, 0.80 mm)`).
 3. **DFM Sanitizer (`dfm.blood`)**:
    - Retains only the largest 4-connected occupied component (`layers > 0`) to eliminate floating islands.
@@ -50,7 +50,7 @@ Offending overhang triangles and problem edges are returned in `DfmReport` so th
 
 - **Pure UI state & view**: `studio_draw` and `studio_on_pure` hold zero I/O effects and are exercised headlessly in `studio_tests.blood` using `ui.Scene.open`, `ui.FakeShell`, and `ui.OutlineText`.
 - **Non-blocking background workers**: `run_studio` opens a `std.tasks.scope` under `std.tasks.PoolTasks` with two persistent worker tasks communicating over `std.sync.Channel` (`job_worker` for Nominatim search/type-ahead, Overpass fetching, heightfield meshing, and DFM verification; `tile_worker` for streaming decoded 256x256 OSM PNG tiles). The UI loop never blocks, renders animated `ui.kit.spinner` progress indicators, and caches the parsed `OsmMap` in RAM so parameter rebuilds skip re-fetching Overpass.
-- **Dynamic HiDPI viewport sizing**: Both the 2D map selector (5 shapes: `Rect`, `Rounded`, `Circle`, `Hexagon`, `Octagon`, optional frameless border, 100 m to 5000 m radius with auto-fit zoom and smooth trackpad wheel accumulation) and the 3D preview dynamically resize with the window (`scene.slab.v.vw`/`vh`). The 2D map renders 1:1 to logical viewport pixels; the 3D preview renders at Retina `dpi` (up to `1600x1100` settled) with incremental barycentric edge stepping, dropping to half resolution only while dragging.
+- **Dynamic HiDPI viewport sizing**: Both the 2D map selector (5 shapes: `Rect`, `Rounded`, `Circle`, `Hexagon`, `Octagon`, optional frameless border, 100 m to 5000 m radius with auto-fit zoom, smooth trackpad wheel accumulation, CCW map rotation `-180..+180 deg` with bilinear tile sampling, upright crop silhouette, and live North compass badge) and the 3D preview dynamically resize with the window (`scene.slab.v.vw`/`vh`). The 2D map renders 1:1 to logical viewport pixels; the 3D preview provides an explicit `Orbit` | `Pan` toggle with 1:1 depth-scaled panning and renders at Retina `dpi` (up to `2048x1440` settled) with incremental barycentric edge stepping and an edge-aware FXAA-lite anti-aliasing pass, dropping to half resolution without AA while dragging.
 - **Search & text editing**: `studio_text_field` adds Enter-to-submit, live debounced Nominatim type-ahead autocomplete (`Up`/`Down`/`Enter`/`Escape`), clear button, and double-click word / triple-click select-all selection via `ui.edit_run` and `TextField.select_all`.
 
 ## Transport Tradeoff

@@ -13,6 +13,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  --place NAME        Geocode place via Nominatim (e.g. \"Shibuya, Tokyo\")\n")
     msg.push("  --lat F64 --lon F64 Explicit center coordinates\n")
     msg.push("  --radius M          Selection radius in meters (default: 400)\n")
+    msg.push("  --bearing DEG       Rotate map CCW in degrees (default: 0)\n")
     msg.push("  --size MM           Plaque outer size in mm (default: 120)\n")
     msg.push("  --shape S           rect | rounded | circle | hex | oct (default: rounded)\n")
     msg.push("  --no-frame          Omit raised border frame (edge-to-edge tile)\n")
@@ -175,6 +176,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
     let lat: f64 = 35.6595
     let lon: f64 = 139.7005
     let radius_m: f64 = 400.0
+    let bearing_deg: f64 = 0.0
     let size_mm: f64 = 120.0
     let shape = core.PlaqueShape.Rounded
     let show_frame = true
@@ -201,6 +203,8 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             if flag_val(args, i) is .Some(v) { lon = parse_f64_flag(v, "--lon") catch { _ => lon }; has_lon = true; i = i + 2u64 } else { i = i + 1u64 }
         } else if a == "--radius" {
             if flag_val(args, i) is .Some(v) { radius_m = parse_f64_flag(v, "--radius") catch { _ => radius_m }; i = i + 2u64 } else { i = i + 1u64 }
+        } else if a == "--bearing" {
+            if flag_val(args, i) is .Some(v) { bearing_deg = parse_f64_flag(v, "--bearing") catch { _ => bearing_deg }; i = i + 2u64 } else { i = i + 1u64 }
         } else if a == "--size" {
             if flag_val(args, i) is .Some(v) { size_mm = parse_f64_flag(v, "--size") catch { _ => size_mm }; i = i + 2u64 } else { i = i + 1u64 }
         } else if a == "--shape" {
@@ -298,10 +302,11 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             center
             radius_m
             size_mm
-            cell_mm: core.effective_cell_mm(size_mm, 0.35)
+            cell_mm: core.effective_cell_mm(size_mm, 0.26)
             shape
             show_frame
             building_scale: b_scale
+            bearing_deg
             title
             profile: prof
             theme
@@ -352,6 +357,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             let st = StudioState.new_default(cache_dir)
             st.center = center
             st.radius_m = radius_m.to_f32()
+            st.bearing_deg = bearing_deg.to_f32()
             st.size_mm = size_mm.to_f32()
             st.title_field.set(label)
             st.apply_built_model(label, move mesh, move report, .Some(move plan), move warnings)

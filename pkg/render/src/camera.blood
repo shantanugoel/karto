@@ -22,7 +22,7 @@ pub fn OrbitCamera.fit_bounds(b: core.MeshBounds) -> OrbitCamera {
         target: math.Vec3.new(cx, cy, cz)
         yaw: -0.72
         pitch: 0.68
-        distance: diag * 1.18
+        distance: diag * 1.26
         fov_y: 0.72
     }
 }
@@ -49,6 +49,16 @@ pub fn OrbitCamera.orbit(mut c: OrbitCamera, dx_px: f32, dy_px: f32) {
 
 pub fn OrbitCamera.pan(mut c: OrbitCamera, dx_px: f32, dy_px: f32) {
     let scale = c.distance * 0.0018
+    let forward = math.Vec3.new(-std.f32.cos(c.pitch) * std.f32.cos(c.yaw), -std.f32.cos(c.pitch) * std.f32.sin(c.yaw), -std.f32.sin(c.pitch))
+    let up_world = math.Vec3.new(0.0, 0.0, 1.0)
+    let right = forward.cross(up_world).normalize_or_zero()
+    let up = right.cross(forward).normalize_or_zero()
+    c.target = c.target.sub(right.scale(dx_px * scale)).add(up.scale(dy_px * scale))
+}
+
+/// Pans the camera target so dragging tracks the cursor 1:1 at the target depth.
+pub fn OrbitCamera.pan_scaled(mut c: OrbitCamera, dx_px: f32, dy_px: f32, vp_h: f32) {
+    let scale = 2.0 * c.distance * std.f32.tan(c.fov_y * 0.5) / std.f32.max(vp_h, 200.0)
     let forward = math.Vec3.new(-std.f32.cos(c.pitch) * std.f32.cos(c.yaw), -std.f32.cos(c.pitch) * std.f32.sin(c.yaw), -std.f32.sin(c.pitch))
     let up_world = math.Vec3.new(0.0, 0.0, 1.0)
     let right = forward.cross(up_world).normalize_or_zero()

@@ -34,10 +34,14 @@ pub enum StudioMsg {
     ZoomOut
     FitZoom
     RefreshTiles
-    MapPointerDown { x: f32, y: f32 }
+    MapPointerDown { x: f32, y: f32, rotate: bool }
     MapPointerMove { x: f32, y: f32 }
     MapPointerUp
     MapWheel { dy: f32, precise: bool }
+    SetMapTool(u64)
+    SetBearing(f32)
+    StepBearing(f32)
+    ResetBearing
     SetRadius(f32)
     SetRadiusQuick(f32)
     SetShape(u64)
@@ -52,6 +56,7 @@ pub enum StudioMsg {
     BuildLiveMap
     BuildDemoMap
     CamPreset(u64)
+    SetV3Tool(u64)
     View3dPointerDown { x: f32, y: f32, pan: bool }
     View3dPointerMove { x: f32, y: f32 }
     View3dPointerUp
@@ -144,6 +149,7 @@ pub struct StudioState {
     pub center: core.GeoCoord = core.GeoCoord { lat: 35.6595, lon: 139.7005 }
     pub zoom: u32 = 15u32
     pub radius_m: f32 = 380.0
+    pub bearing_deg: f32 = 0.0
     pub shape_idx: u64 = 1u64 // 0=Rect, 1=Rounded, 2=Circle, 3=Hex, 4=Oct
     pub size_mm: f32 = 120.0
     pub detail_idx: u64 = 1u64 // 0=Fast, 1=Std, 2=Fine
@@ -154,10 +160,15 @@ pub struct StudioState {
     pub theme_idx: u64 = 0u64
 
     // Active pointer drag and wheel accumulation state.
+    pub map_tool_idx: u64 = 0u64 // 0=Pan, 1=Rotate
     pub map_dragging: bool = false
+    pub map_rotating: bool = false
+    pub map_rot_start_angle: f32 = 0.0
+    pub map_rot_start_bearing: f32 = 0.0
     pub map_last_x: f32 = 0.0
     pub map_last_y: f32 = 0.0
     pub map_wheel_accum: f32 = 0.0
+    pub v3_tool_idx: u64 = 0u64 // 0=Orbit, 1=Pan
     pub v3_dragging: bool = false
     pub v3_pan_mode: bool = false
     pub v3_last_x: f32 = 0.0
@@ -229,10 +240,15 @@ pub fn theme_from_idx(idx: u64) -> core.ColorTheme {
 
 pub fn detail_cell_mm(idx: u64) -> f64 {
     match idx {
-        0u64 => 0.55
-        2u64 => 0.24
-        _ => 0.36
+        0u64 => 0.42
+        2u64 => 0.18
+        _ => 0.26
     }
+}
+
+priv fn wrap_bearing_deg(deg: f32) -> f32 {
+    let d = std.f32.rem_euclid(deg + 180.0, 360.0) - 180.0
+    if std.f32.abs(d) < 0.05 { 0.0 } else { d }
 }
 
 pub fn nozzle_from_idx(idx: u64) -> f64 {
@@ -274,6 +290,7 @@ pub fn StudioState.current_config(s: StudioState) -> core.BuildConfig {
         shape: shape_from_idx(s.shape_idx)
         show_frame: s.show_frame
         building_scale: s.building_scale.to_f64()
+        bearing_deg: s.bearing_deg.to_f64()
         title: s.title_field.value.clone()
         profile: prof
         theme: theme_from_idx(s.theme_idx)
@@ -387,12 +404,13 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
     if s.map_dirty {
         let mw = std.f32.round(s.vp_w).to_u64()
         let mh = std.f32.round(s.vp_h).to_u64()
-        let fb = render.render_map_viewport(
+        let fb = render.render_map_viewport_rotated(
             mw,
             mh,
             s.center,
             s.zoom,
             s.radius_m.to_f64(),
+            s.bearing_deg.to_f64(),
             shape_from_idx(s.shape_idx),
             s.ram_tiles.view_of(),
         )
@@ -400,8 +418,8 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
         s.map_dirty = false
     }
     if s.view3d_dirty {
-        let full_w = std.num.clamp<u64>(std.f32.round(s.vp_w * s.dpi).to_u64(), 640u64, 1600u64)
-        let full_h = std.num.clamp<u64>(std.f32.round(s.vp_h * s.dpi).to_u64(), 480u64, 1100u64)
+        let full_w = std.num.clamp<u64>(std.f32.round(s.vp_w * s.dpi).to_u64(), 640u64, 2048u64)
+        let full_h = std.num.clamp<u64>(std.f32.round(s.vp_h * s.dpi).to_u64(), 480u64, 1440u64)
         let w = if fast_3d { std.num.max<u64>(320u64, full_w / 2u64) } else { full_w }
         let h = if fast_3d { std.num.max<u64>(240u64, full_h / 2u64) } else { full_h }
         let lh = s.current_profile().layer_height_mm.to_f32()
@@ -411,6 +429,7 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
             slice_z_mm: s.slice_layer.to_f32() * lh
             layer_height_mm: lh
             show_wireframe: s.show_wireframe
+            antialias: !fast_3d
             ..render.Render3dOpts {}
         }
         let rep_opt: Option<view core.DfmReport> = if s.report is .Some(r) { .Some(r) } else { .None }
@@ -536,24 +555,58 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.map_dirty = true
             s.pending_io = .FetchTiles
         }
-        .MapPointerDown { x, y } => {
+        .MapPointerDown { x, y, rotate } => {
             s.show_suggestions = false
-            s.map_dragging = true
-            s.map_last_x = x
-            s.map_last_y = y
+            if rotate {
+                s.map_rotating = true
+                s.map_dragging = false
+                s.map_rot_start_angle = std.f32.atan2(y - s.vp_h * 0.5, x - s.vp_w * 0.5)
+                s.map_rot_start_bearing = s.bearing_deg
+            } else {
+                s.map_dragging = true
+                s.map_rotating = false
+                s.map_last_x = x
+                s.map_last_y = y
+            }
         }
         .MapPointerMove { x, y } => {
-            if s.map_dragging {
+            if s.map_rotating {
+                let angle = std.f32.atan2(y - s.vp_h * 0.5, x - s.vp_w * 0.5)
+                let delta_deg = (s.map_rot_start_angle - angle) * 57.2957795
+                s.bearing_deg = wrap_bearing_deg(s.map_rot_start_bearing + delta_deg)
+                s.map_dirty = true
+            } else if s.map_dragging {
                 let dx = (x - s.map_last_x).to_f64()
                 let dy = (y - s.map_last_y).to_f64()
                 s.map_last_x = x
                 s.map_last_y = y
+                let rad = s.bearing_deg.to_f64() * core.DEG_TO_RAD
+                let cs = std.f64.cos(rad)
+                let sn = std.f64.sin(rad)
+                // Inverse-rotate screen pan delta into Web Mercator world pixels.
+                let dwx = -dx * cs + dy * sn
+                let dwy = -dx * sn - dy * cs
                 let (wx, wy) = core.latlon_to_world_px(s.center, s.zoom)
-                s.center = core.world_px_to_latlon(wx - dx, wy - dy, s.zoom)
+                s.center = core.world_px_to_latlon(wx + dwx, wy + dwy, s.zoom)
                 s.map_dirty = true
             }
         }
-        .MapPointerUp => { s.map_dragging = false; s.map_dirty = true; s.pending_io = .FetchTiles }
+        .MapPointerUp => { s.map_dragging = false; s.map_rotating = false; s.map_dirty = true; s.pending_io = .FetchTiles }
+        .SetMapTool(i) => { s.map_tool_idx = i }
+        .SetBearing(v) => {
+            s.bearing_deg = wrap_bearing_deg(v)
+            s.map_dirty = true
+        }
+        .StepBearing(delta) => {
+            s.bearing_deg = wrap_bearing_deg(s.bearing_deg + delta)
+            s.map_dirty = true
+            s.pending_io = .FetchTiles
+        }
+        .ResetBearing => {
+            s.bearing_deg = 0.0
+            s.map_dirty = true
+            s.pending_io = .FetchTiles
+        }
         .MapWheel { dy, precise } => {
             let threshold: f32 = if precise { 22.0 } else { 1.0 }
             s.map_wheel_accum = s.map_wheel_accum + dy
@@ -607,6 +660,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             }
             s.view3d_dirty = true
         }
+        .SetV3Tool(i) => { s.v3_tool_idx = i }
         .View3dPointerDown { x, y, pan } => {
             s.v3_dragging = true
             s.v3_pan_mode = pan
@@ -620,7 +674,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 s.v3_last_x = x
                 s.v3_last_y = y
                 if s.v3_pan_mode {
-                    s.cam.pan(dx, dy)
+                    s.cam.pan_scaled(dx, dy, s.vp_h)
                 } else {
                     s.cam.orbit(dx, dy)
                 }
@@ -756,7 +810,7 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
         // Live type-ahead autocomplete suggestions dropdown.
         draw_suggestions(s, mut v)
 
-        // Quick-jump city preset chips.
+        // Quick-jump city preset chips + 2D map pan/rotate mode toggle.
         v.row("presets", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
             let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
             v.text("plbl", "Jump:", lbl_st)
@@ -766,6 +820,14 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
                 v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
                     ui.kit.button(mut v, "p", p.name, ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, .ApplyPreset(i))
                 })
+            }
+            v.space()
+            let map_tools: [str; 2] = ["Pan", "Rotate"]
+            ui.kit.segments(mut v, "map_tool", map_tools, s.map_tool_idx, 128.0, .Dark, |i| .SetMapTool(i))
+            let b_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
+            v.text("brg", "${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)} deg", b_st)
+            if std.f32.abs(s.bearing_deg) > 0.5 {
+                ui.kit.button(mut v, "rst_n", "Reset N", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ResetBearing)
             }
         })
 
@@ -786,10 +848,13 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
         })
         v.on_input(|move ev| -> ui.Reply<StudioMsg> {
             match ev.kind {
-                .Down { .. } => .Send(.MapPointerDown { x: ev.x, y: ev.y })
-                .Move => if s.map_dragging { .Send(.MapPointerMove { x: ev.x, y: ev.y }) } else { .Pass }
-                .Up { .. } => if s.map_dragging { .Send(.MapPointerUp) } else { .Pass }
-                .Cancel => if s.map_dragging { .Send(.MapPointerUp) } else { .Pass }
+                .Down { .. } => {
+                    let rotate = (s.map_tool_idx == 1u64) || ev.mods.shift || ev.mods.opt
+                    .Send(.MapPointerDown { x: ev.x, y: ev.y, rotate })
+                }
+                .Move => if s.map_dragging || s.map_rotating { .Send(.MapPointerMove { x: ev.x, y: ev.y }) } else { .Pass }
+                .Up { .. } => if s.map_dragging || s.map_rotating { .Send(.MapPointerUp) } else { .Pass }
+                .Cancel => if s.map_dragging || s.map_rotating { .Send(.MapPointerUp) } else { .Pass }
                 .Wheel { dy, precise, .. } => .Send(.MapWheel { dy, precise })
                 _ => .Pass
             }
@@ -801,7 +866,7 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             let hint_txt = if exceeds {
                 "Crop extends past viewport! Click Fit or zoom out to preview full outline."
             } else {
-                "Drag map to pan  |  Scroll to zoom  |  Orange outline = exact 3D print crop"
+                "Drag to pan (Rotate tool or Shift-drag to rotate)  |  Scroll to zoom  |  Orange outline = 3D crop"
             }
             v.text("hint", hint_txt, hint_st)
             v.space()
@@ -831,6 +896,19 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "r1k", "1km", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(1000.0))
             ui.kit.button(mut v, "r2k", "2km", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(2000.0))
             ui.kit.button(mut v, "r5k", "5km", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(5000.0))
+        })
+
+        v.row("rot_h", ui.Box { h: .Hug }, |mut v| {
+            v.text("l", "Map Rotation", lbl_st)
+            v.space()
+            v.text("v", "${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)} deg", sub_st)
+        })
+        ui.kit.slider(mut v, "rot", "Rotation", s.bearing_deg, ui.kit.SliderSpec { min: -180.0, max: 180.0, step: 1.0, width: 300.0 }, .Dark, |val| .SetBearing(val))
+        v.row("rot_q", ui.Box { h: .Hug, gap: 4.0 }, |mut v| {
+            ui.kit.button(mut v, "rm15", "-15", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StepBearing(-15.0))
+            ui.kit.button(mut v, "r0", "0 N", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ResetBearing)
+            ui.kit.button(mut v, "rp15", "+15", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StepBearing(15.0))
+            ui.kit.button(mut v, "rp45", "+45", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StepBearing(45.0))
         })
 
         v.text("sh_l", "Plaque Shape", lbl_st)
@@ -892,9 +970,11 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "top", "Top", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(1u64))
             ui.kit.button(mut v, "front", "Front", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(2u64))
             ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CamPreset(3u64))
+            let v3_tools: [str; 2] = ["Orbit", "Pan"]
+            ui.kit.segments(mut v, "v3_tool", v3_tools, s.v3_tool_idx, 128.0, .Dark, |i| .SetV3Tool(i))
             v.space()
             let modes: [str; 4] = ["Filament", "Clay", "Height", "Issues"]
-            ui.kit.segments(mut v, "mode", modes, s.shading_idx, 250.0, .Dark, |i| .SetShadingMode(i))
+            ui.kit.segments(mut v, "mode", modes, s.shading_idx, 296.0, .Dark, |i| .SetShadingMode(i))
         })
 
         let frame_st = v.style(ui.Style {
@@ -914,7 +994,7 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
         v.on_input(|move ev| -> ui.Reply<StudioMsg> {
             match ev.kind {
                 .Down { button, .. } => {
-                    let pan = ev.mods.shift || (button is .Right)
+                    let pan = (s.v3_tool_idx == 1u64) || ev.mods.shift || ev.mods.cmd || ev.mods.opt || (button is .Right) || (button is .Middle)
                     .Send(.View3dPointerDown { x: ev.x, y: ev.y, pan })
                 }
                 .Move => if s.v3_dragging { .Send(.View3dPointerMove { x: ev.x, y: ev.y }) } else { .Pass }
@@ -927,7 +1007,7 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
 
         let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
         v.row("v3_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            v.text("hint", "Drag to orbit  |  Shift/Right-drag to pan  |  Scroll to zoom  |  Cmd+1/2/3/0 views", hint_st)
+            v.text("hint", "Drag to orbit (Pan tool or Shift/Right-drag to pan)  |  Scroll to zoom  |  Cmd+1/2/3/0 views", hint_st)
             v.space()
             if s.report is .Some(r) {
                 v.text("dim", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_y().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_z().to_f64(), 1u64)} mm  (${r.tri_count} tris)", hint_st)
@@ -1198,7 +1278,7 @@ priv fn run_tile_worker(
 priv fn queue_visible_tiles(mut state: StudioState, tile_tx: std.sync.Sink<TileReq>, refresh: bool) {
     let mw = std.f32.round(state.vp_w).to_u64()
     let mh = std.f32.round(state.vp_h).to_u64()
-    let coords = render.visible_tile_coords(mw, mh, state.center, state.zoom)
+    let coords = render.visible_tile_coords_rotated(mw, mh, state.center, state.zoom, state.bearing_deg.to_f64())
     let missing: Vec<(u32, u32, u32)> = []
     for c in coords {
         if refresh || !has_ram_tile(state.ram_tiles.view_of(), c.0, c.1, c.2) {
@@ -1225,7 +1305,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
 
     let mw = std.f32.round(state.vp_w).to_u64()
     let mh = std.f32.round(state.vp_h).to_u64()
-    let init_map_fb = render.render_map_viewport(mw, mh, state.center, state.zoom, state.radius_m.to_f64(), shape_from_idx(state.shape_idx), [])
+    let init_map_fb = render.render_map_viewport_rotated(mw, mh, state.center, state.zoom, state.radius_m.to_f64(), state.bearing_deg.to_f64(), shape_from_idx(state.shape_idx), [])
     state.map_img = sh.upload_image(init_map_fb.rgba.view_of(), mw, mh)
     let init_v3_fb = render.Framebuffer.new(640u64, 480u64)
     init_v3_fb.clear(20u8, 24u8, 32u8, 255u8)

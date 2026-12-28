@@ -14,6 +14,19 @@ pub fn project_m(center: GeoCoord, coord: GeoCoord) -> (f64, f64) {
     (east, north)
 }
 
+/// Projects `(lat, lon)` to local meters rotated CCW by `bearing_deg` around `center`.
+/// A positive bearing (for example `29.0` for Manhattan) rotates NNE avenues onto `+Y`.
+pub fn project_rotated_m(center: GeoCoord, coord: GeoCoord, bearing_deg: f64) -> (f64, f64) {
+    let (east, north) = project_m(center, coord)
+    if std.f64.abs(bearing_deg) < 1e-6 {
+        return (east, north)
+    }
+    let rad = bearing_deg * DEG_TO_RAD
+    let cs = std.f64.cos(rad)
+    let sn = std.f64.sin(rad)
+    (east * cs - north * sn, east * sn + north * cs)
+}
+
 /// Inverse of `project_m`.
 pub fn unproject_m(center: GeoCoord, east_m: f64, north_m: f64) -> GeoCoord {
     let cos_lat = std.f64.max(0.01, std.f64.cos(center.lat * DEG_TO_RAD))

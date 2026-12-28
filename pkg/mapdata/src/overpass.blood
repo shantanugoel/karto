@@ -97,7 +97,7 @@ pub fn fetch_overpass_raw_for_radius(bbox: core.GeoBBox, radius_m: f64, opts: Fe
 /// Fetches and parses OpenStreetMap features for `center` and `radius_m`.
 /// Returns `(map, from_cache)`.
 pub fn fetch_osm_map(center: core.GeoCoord, radius_m: f64, opts: FetchOpts) -> (core.OsmMap, bool) needs { MapHttp, MapCache } fails { MapIoError, core.CoreError } {
-    let bbox = core.bbox_for_radius(center, radius_m, 1.08)
+    let bbox = core.bbox_for_radius(center, radius_m, 1.45)
     let (json_text, from_cache) = fetch_overpass_raw_for_radius(bbox, radius_m, opts)?
     let map = core.parse_overpass_json(json_text)?
     (move map, from_cache)

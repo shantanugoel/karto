@@ -12,11 +12,23 @@ pub struct CachedMapTile {
 
 /// Returns the list of `(z, x, y)` OSM tile coordinates covering a `width x height` viewport.
 pub fn visible_tile_coords(width: u64, height: u64, center: core.GeoCoord, zoom: u32) -> Vec<(u32, u32, u32)> {
+    visible_tile_coords_rotated(width, height, center, zoom, 0.0)
+}
+
+/// Returns `(z, x, y)` OSM tile coordinates covering a viewport rotated by `bearing_deg`.
+pub fn visible_tile_coords_rotated(width: u64, height: u64, center: core.GeoCoord, zoom: u32, bearing_deg: f64) -> Vec<(u32, u32, u32)> {
     let (cx_w, cy_w) = core.latlon_to_world_px(center, zoom)
-    let left = cx_w - width.to_f64() * 0.5
-    let right = cx_w + width.to_f64() * 0.5
-    let top = cy_w - height.to_f64() * 0.5
-    let bottom = cy_w + height.to_f64() * 0.5
+    let rotated = std.f64.abs(bearing_deg) > 0.01
+    let half_w = if rotated {
+        std.f64.ceil(std.f64.sqrt(width.to_f64() * width.to_f64() + height.to_f64() * height.to_f64()) * 0.5)
+    } else {
+        width.to_f64() * 0.5
+    }
+    let half_h = if rotated { half_w } else { height.to_f64() * 0.5 }
+    let left = cx_w - half_w
+    let right = cx_w + half_w
+    let top = cy_w - half_h
+    let bottom = cy_w + half_h
     let max_tile = std.f64.pow(2.0, zoom.to_f64()).to_i64()
     let tx0 = std.f64.floor(left / 256.0).to_i64()
     let tx1 = std.f64.floor(right / 256.0).to_i64()
@@ -75,8 +87,112 @@ priv fn inside_footprint_px(dx: f32, dy: f32, half_px: f32, shape: core.PlaqueSh
     }
 }
 
+priv fn find_tile_index(tiles: [CachedMapTile], z: u32, x: u32, y: u32) -> i64 {
+    for i in 0u64..tiles.len() {
+        let t = tiles[i]
+        if t.z == z && t.x == x && t.y == y {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn draw_filled_disc(mut fb: Framebuffer, cx: f32, cy: f32, rad: f32, r: u8, g: u8, b: u8, alpha: f32) {
+    let x0 = std.num.max<i64>(0, std.f32.floor(cx - rad - 1.0).to_i64())
+    let x1 = std.num.min<i64>(fb.width.to_i64() - 1, std.f32.ceil(cx + rad + 1.0).to_i64())
+    let y0 = std.num.max<i64>(0, std.f32.floor(cy - rad - 1.0).to_i64())
+    let y1 = std.num.min<i64>(fb.height.to_i64() - 1, std.f32.ceil(cy + rad + 1.0).to_i64())
+    for y in y0..=y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        for x in x0..=x1 {
+            let dx = x.to_f32() + 0.5 - cx
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d <= rad + 0.5 {
+                let cov = std.f32.clamp(rad + 0.5 - d, 0.0, 1.0)
+                fb.blend_pixel(x, y, r, g, b, alpha * cov)
+            }
+        }
+    }
+}
+
+priv fn draw_compass(mut fb: Framebuffer, bearing_deg: f64) {
+    if fb.width < 80u64 || fb.height < 80u64 { return }
+    let cx = fb.width.to_f32() - 36.0
+    let cy: f32 = 36.0
+    let rad: f32 = 20.0
+    draw_filled_disc(mut fb, cx, cy, rad, 18u8, 22u8, 30u8, 0.84)
+    fb.draw_circle_outline(cx, cy, rad, 108u8, 122u8, 142u8, 0.72)
+
+    let br = bearing_deg.to_f32() * 0.017453292
+    // True North vector in screen space (+x right, +y down) when map is rotated CCW by bearing_deg.
+    let nx = -std.f32.sin(br)
+    let ny = -std.f32.cos(br)
+    let px = -ny
+    let py = nx
+
+    let n_tip_x = std.f32.round(cx + nx * 13.0).to_i64()
+    let n_tip_y = std.f32.round(cy + ny * 13.0).to_i64()
+    let s_tip_x = std.f32.round(cx - nx * 12.0).to_i64()
+    let s_tip_y = std.f32.round(cy - ny * 12.0).to_i64()
+    let l_x = std.f32.round(cx - px * 3.8).to_i64()
+    let l_y = std.f32.round(cy - py * 3.8).to_i64()
+    let r_x = std.f32.round(cx + px * 3.8).to_i64()
+    let r_y = std.f32.round(cy + py * 3.8).to_i64()
+
+    // South needle tail (white/silver).
+    fb.draw_thick_line_2d(l_x, l_y, s_tip_x, s_tip_y, 212u8, 220u8, 232u8, 0.90)
+    fb.draw_thick_line_2d(r_x, r_y, s_tip_x, s_tip_y, 212u8, 220u8, 232u8, 0.90)
+    // North needle head (red).
+    fb.draw_thick_line_2d(l_x, l_y, n_tip_x, n_tip_y, 244u8, 76u8, 64u8, 0.98)
+    fb.draw_thick_line_2d(r_x, r_y, n_tip_x, n_tip_y, 244u8, 76u8, 64u8, 0.98)
+    fb.draw_thick_line_2d(std.f32.round(cx).to_i64(), std.f32.round(cy).to_i64(), n_tip_x, n_tip_y, 244u8, 76u8, 64u8, 0.95)
+    draw_filled_disc(mut fb, cx, cy, 2.5, 244u8, 246u8, 250u8, 0.95)
+
+    // Tiny crisp "N" glyph outside the north tip.
+    let ncx = std.f32.round(cx + nx * 26.5).to_i64()
+    let ncy = std.f32.round(cy + ny * 26.5).to_i64()
+    if ncx >= 4 && ncy >= 5 && ncx < fb.width.to_i64() - 4 && ncy < fb.height.to_i64() - 5 {
+        fb.draw_line_2d(ncx - 2, ncy + 3, ncx - 2, ncy - 3, 248u8, 128u8, 114u8, 0.95)
+        fb.draw_line_2d(ncx - 2, ncy - 3, ncx + 2, ncy + 3, 248u8, 128u8, 114u8, 0.95)
+        fb.draw_line_2d(ncx + 2, ncy + 3, ncx + 2, ncy - 3, 248u8, 128u8, 114u8, 0.95)
+    }
+}
+
+priv fn sample_tile_bilinear(tile: view CachedMapTile, u: f64, v: f64) -> (u8, u8, u8) {
+    let tw = tile.w.to_i64()
+    let th = tile.h.to_i64()
+    let uc = std.f64.clamp(u, 0.0, (tw - 1).to_f64())
+    let vc = std.f64.clamp(v, 0.0, (th - 1).to_f64())
+    let x0 = std.f64.floor(uc).to_i64()
+    let y0 = std.f64.floor(vc).to_i64()
+    let x1 = std.num.min<i64>(tw - 1, x0 + 1)
+    let y1 = std.num.min<i64>(th - 1, y0 + 1)
+    let fx = (uc - x0.to_f64()).to_f32()
+    let fy = (vc - y0.to_f64()).to_f32()
+    let ifx = 1.0 - fx
+    let ify = 1.0 - fy
+
+    let tw_u = tile.w.to_u64()
+    let p00 = (y0.to_u64() * tw_u + x0.to_u64()) * 4u64
+    let p10 = (y0.to_u64() * tw_u + x1.to_u64()) * 4u64
+    let p01 = (y1.to_u64() * tw_u + x0.to_u64()) * 4u64
+    let p11 = (y1.to_u64() * tw_u + x1.to_u64()) * 4u64
+    let len = tile.rgba.len()
+    if p11 + 2u64 >= len {
+        return (24u8, 30u8, 40u8)
+    }
+    let w00 = ifx * ify
+    let w10 = fx * ify
+    let w01 = ifx * fy
+    let w11 = fx * fy
+    let r = tile.rgba[p00].to_f32() * w00 + tile.rgba[p10].to_f32() * w10 + tile.rgba[p01].to_f32() * w01 + tile.rgba[p11].to_f32() * w11
+    let g = tile.rgba[p00 + 1u64].to_f32() * w00 + tile.rgba[p10 + 1u64].to_f32() * w10 + tile.rgba[p01 + 1u64].to_f32() * w01 + tile.rgba[p11 + 1u64].to_f32() * w11
+    let b = tile.rgba[p00 + 2u64].to_f32() * w00 + tile.rgba[p10 + 2u64].to_f32() * w10 + tile.rgba[p01 + 2u64].to_f32() * w01 + tile.rgba[p11 + 2u64].to_f32() * w11
+    (std.f32.clamp(r, 0.0, 255.0).to_u8(), std.f32.clamp(g, 0.0, 255.0).to_u8(), std.f32.clamp(b, 0.0, 255.0).to_u8())
+}
+
 /// Renders the interactive 2D map selector viewport with cached OSM tiles, graticule fallback,
-/// dimmed outer vignette, exact print footprint overlay, center crosshair, and scale bar.
+/// dimmed outer vignette, exact print footprint overlay, center crosshair, compass, and scale bar.
 pub fn render_map_viewport(
     width: u64,
     height: u64,
@@ -86,47 +202,124 @@ pub fn render_map_viewport(
     shape: core.PlaqueShape,
     tiles: [CachedMapTile],
 ) -> Framebuffer {
+    render_map_viewport_rotated(width, height, center, zoom, radius_m, 0.0, shape, tiles)
+}
+
+/// Renders the 2D map selector viewport rotated CCW by `bearing_deg` while keeping
+/// the plaque crop silhouette upright and displaying a rotated North compass indicator.
+pub fn render_map_viewport_rotated(
+    width: u64,
+    height: u64,
+    center: core.GeoCoord,
+    zoom: u32,
+    radius_m: f64,
+    bearing_deg: f64,
+    shape: core.PlaqueShape,
+    tiles: [CachedMapTile],
+) -> Framebuffer {
     let fb = Framebuffer.new(width, height)
     fb.clear(24u8, 30u8, 40u8, 255u8)
     if width == 0u64 || height == 0u64 { return fb }
 
     let (cx_w, cy_w) = core.latlon_to_world_px(center, zoom)
-    let top_left_x = cx_w - width.to_f64() * 0.5
-    let top_left_y = cy_w - height.to_f64() * 0.5
-
-    // Subtle dark cartographic grid fallback across the whole viewport.
-    let grid_step: i64 = 64
-    let gx = ((top_left_x.to_i64() % grid_step) + grid_step) % grid_step
-    let x = -gx
-    while x < width.to_i64() {
-        fb.draw_line_2d(x, 0, x, height.to_i64() - 1, 44u8, 56u8, 72u8, 0.55)
-        x = x + grid_step
-    }
-    let gy = ((top_left_y.to_i64() % grid_step) + grid_step) % grid_step
-    let y = -gy
-    while y < height.to_i64() {
-        fb.draw_line_2d(0, y, width.to_i64() - 1, y, 44u8, 56u8, 72u8, 0.55)
-        y = y + grid_step
-    }
-
-    // Blit all available slippy map tiles at exact Web Mercator pixel offsets.
     let max_tile = std.f64.pow(2.0, zoom.to_f64()).to_i64()
-    let tx0 = std.f64.floor(top_left_x / 256.0).to_i64()
-    let tx1 = std.f64.floor((top_left_x + width.to_f64()) / 256.0).to_i64()
-    let ty0 = std.num.max<i64>(0, std.f64.floor(top_left_y / 256.0).to_i64())
-    let ty1 = std.num.min<i64>(max_tile - 1, std.f64.floor((top_left_y + height.to_f64()) / 256.0).to_i64())
+    let world_px = max_tile.to_f64() * 256.0
+    let fcx_d = width.to_f64() * 0.5
+    let fcy_d = height.to_f64() * 0.5
 
-    for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            let wx = ((tx % max_tile) + max_tile) % max_tile
-            if find_tile(tiles, zoom, wx.to_u32(), ty.to_u32()) is .Some(tile) {
-                let dst_x = std.f64.round(tx.to_f64() * 256.0 - top_left_x).to_i64()
-                let dst_y = std.f64.round(ty.to_f64() * 256.0 - top_left_y).to_i64()
-                fb.blit_tile_rgba(dst_x, dst_y, tile.rgba.view_of(), tile.w.to_u64(), tile.h.to_u64())
-            } else {
-                let dst_x = std.f64.round(tx.to_f64() * 256.0 - top_left_x).to_i64()
-                let dst_y = std.f64.round(ty.to_f64() * 256.0 - top_left_y).to_i64()
-                fb.draw_rect_outline(dst_x, dst_y, dst_x + 255, dst_y + 255, 58u8, 72u8, 92u8, 0.35)
+    if std.f64.abs(bearing_deg) < 0.01 {
+        let top_left_x = cx_w - fcx_d
+        let top_left_y = cy_w - fcy_d
+
+        // Subtle dark cartographic grid fallback across the whole viewport.
+        let grid_step: i64 = 64
+        let gx = ((top_left_x.to_i64() % grid_step) + grid_step) % grid_step
+        let x = -gx
+        while x < width.to_i64() {
+            fb.draw_line_2d(x, 0, x, height.to_i64() - 1, 44u8, 56u8, 72u8, 0.55)
+            x = x + grid_step
+        }
+        let gy = ((top_left_y.to_i64() % grid_step) + grid_step) % grid_step
+        let y = -gy
+        while y < height.to_i64() {
+            fb.draw_line_2d(0, y, width.to_i64() - 1, y, 44u8, 56u8, 72u8, 0.55)
+            y = y + grid_step
+        }
+
+        // Blit all available slippy map tiles at exact Web Mercator pixel offsets.
+        let tx0 = std.f64.floor(top_left_x / 256.0).to_i64()
+        let tx1 = std.f64.floor((top_left_x + width.to_f64()) / 256.0).to_i64()
+        let ty0 = std.num.max<i64>(0, std.f64.floor(top_left_y / 256.0).to_i64())
+        let ty1 = std.num.min<i64>(max_tile - 1, std.f64.floor((top_left_y + height.to_f64()) / 256.0).to_i64())
+
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let wx = ((tx % max_tile) + max_tile) % max_tile
+                if find_tile(tiles, zoom, wx.to_u32(), ty.to_u32()) is .Some(tile) {
+                    let dst_x = std.f64.round(tx.to_f64() * 256.0 - top_left_x).to_i64()
+                    let dst_y = std.f64.round(ty.to_f64() * 256.0 - top_left_y).to_i64()
+                    fb.blit_tile_rgba(dst_x, dst_y, tile.rgba.view_of(), tile.w.to_u64(), tile.h.to_u64())
+                } else {
+                    let dst_x = std.f64.round(tx.to_f64() * 256.0 - top_left_x).to_i64()
+                    let dst_y = std.f64.round(ty.to_f64() * 256.0 - top_left_y).to_i64()
+                    fb.draw_rect_outline(dst_x, dst_y, dst_x + 255, dst_y + 255, 58u8, 72u8, 92u8, 0.35)
+                }
+            }
+        }
+    } else {
+        let rad = bearing_deg * core.DEG_TO_RAD
+        let cs = std.f64.cos(rad)
+        let sn = std.f64.sin(rad)
+        let last_tx: i64 = -999999
+        let last_ty: i64 = -999999
+        let last_idx: i64 = -1
+        for py in 0u64..height {
+            let dy = py.to_f64() + 0.5 - fcy_d
+            let base_wx = cx_w - dy * sn
+            let base_wy = cy_w + dy * cs
+            let row = py * width
+            for px in 0u64..width {
+                let dx = px.to_f64() + 0.5 - fcx_d
+                let wx = std.f64.rem_euclid(base_wx + dx * cs, world_px)
+                let wy = base_wy + dx * sn
+                let p = (row + px) * 4u64
+                if wy < 0.0 || wy >= world_px {
+                    continue
+                }
+                let tx = std.f64.floor(wx / 256.0).to_i64()
+                let ty = std.f64.floor(wy / 256.0).to_i64()
+                if tx != last_tx || ty != last_ty {
+                    last_tx = tx
+                    last_ty = ty
+                    let wtx = ((tx % max_tile) + max_tile) % max_tile
+                    last_idx = find_tile_index(tiles, zoom, wtx.to_u32(), ty.to_u32())
+                }
+                if last_idx >= 0 {
+                    let u = wx - tx.to_f64() * 256.0 - 0.5
+                    let v = wy - ty.to_f64() * 256.0 - 0.5
+                    let (r, g, b) = sample_tile_bilinear(tiles[last_idx.to_u64()], u, v)
+                    fb.rgba[p] = r
+                    fb.rgba[p + 1u64] = g
+                    fb.rgba[p + 2u64] = b
+                    fb.rgba[p + 3u64] = 255u8
+                } else {
+                    // Rotated cartographic graticule fallback for unloaded tiles.
+                    let gx = std.f64.rem_euclid(wx, 64.0)
+                    let gy = std.f64.rem_euclid(wy, 64.0)
+                    let bx = std.f64.rem_euclid(wx, 256.0)
+                    let by = std.f64.rem_euclid(wy, 256.0)
+                    if bx < 1.0 || by < 1.0 {
+                        fb.rgba[p] = 44u8
+                        fb.rgba[p + 1u64] = 54u8
+                        fb.rgba[p + 2u64] = 68u8
+                        fb.rgba[p + 3u64] = 255u8
+                    } else if gx < 1.0 || gy < 1.0 {
+                        fb.rgba[p] = 35u8
+                        fb.rgba[p + 1u64] = 44u8
+                        fb.rgba[p + 2u64] = 57u8
+                        fb.rgba[p + 3u64] = 255u8
+                    }
+                }
             }
         }
     }
@@ -230,6 +423,8 @@ pub fn render_map_viewport(
     fb.draw_thick_line_2d(bx0, by0, bx0 + bar_px, by0, 240u8, 244u8, 250u8, 0.95)
     fb.draw_line_2d(bx0, by0 - 4, bx0, by0 + 2, 240u8, 244u8, 250u8, 0.95)
     fb.draw_line_2d(bx0 + bar_px, by0 - 4, bx0 + bar_px, by0 + 2, 240u8, 244u8, 250u8, 0.95)
+
+    draw_compass(mut fb, bearing_deg)
 
     fb
 }

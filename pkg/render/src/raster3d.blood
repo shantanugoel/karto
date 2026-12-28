@@ -26,6 +26,7 @@ pub struct Render3dOpts {
     pub slice_z_mm: f32 = 999.0
     pub layer_height_mm: f32 = 0.2
     pub show_wireframe: bool = false
+    pub antialias: bool = true
     pub bg_r: u8 = 20u8
     pub bg_g: u8 = 24u8
     pub bg_b: u8 = 32u8
@@ -94,6 +95,72 @@ priv fn draw_build_plate(mut fb: Framebuffer, vp: math.Mat4, b: core.MeshBounds)
 
 priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+priv fn luma_at(src: [u8], width: u64, x: u64, y: u64) -> f32 {
+    let p = (y * width + x) * 4u64
+    0.299 * src[p].to_f32() + 0.587 * src[p + 1u64].to_f32() + 0.114 * src[p + 2u64].to_f32()
+}
+
+/// Edge-aware luminance anti-aliasing pass (FXAA-lite) to soften diagonal staircases
+/// on silhouettes and building rooflines while keeping flat faces and thin strokes sharp.
+priv fn apply_fxaa_lite(mut fb: Framebuffer) {
+    let w = fb.width
+    let h = fb.height
+    if w < 3u64 || h < 3u64 { return }
+    let src = fb.rgba.clone()
+    let s = src.view_of()
+    for y in 1u64..(h - 1u64) {
+        let row = y * w
+        for x in 1u64..(w - 1u64) {
+            let lm = luma_at(s, w, x, y)
+            let ln = luma_at(s, w, x, y - 1u64)
+            let ls = luma_at(s, w, x, y + 1u64)
+            let lw = luma_at(s, w, x - 1u64, y)
+            let le = luma_at(s, w, x + 1u64, y)
+            let lmin = std.f32.min(lm, std.f32.min(std.f32.min(ln, ls), std.f32.min(lw, le)))
+            let lmax = std.f32.max(lm, std.f32.max(std.f32.max(ln, ls), std.f32.max(lw, le)))
+            let rng = lmax - lmin
+            if rng < std.f32.max(10.0, lmax * 0.12) { continue }
+
+            let lnw = luma_at(s, w, x - 1u64, y - 1u64)
+            let lne = luma_at(s, w, x + 1u64, y - 1u64)
+            let lsw = luma_at(s, w, x - 1u64, y + 1u64)
+            let lse = luma_at(s, w, x + 1u64, y + 1u64)
+
+            let edge_horz = std.f32.abs(lnw - 2.0 * lw + lsw)
+                + 2.0 * std.f32.abs(ln - 2.0 * lm + ls)
+                + std.f32.abs(lne - 2.0 * le + lse)
+            let edge_vert = std.f32.abs(lnw - 2.0 * ln + lne)
+                + 2.0 * std.f32.abs(lw - 2.0 * lm + le)
+                + std.f32.abs(lsw - 2.0 * ls + lse)
+
+            let horz = edge_horz >= edge_vert
+            let (nb_x, nb_y, diff_n, tan_min) = if horz {
+                let dn = std.f32.abs(ln - lm)
+                let ds = std.f32.abs(ls - lm)
+                let tm = std.f32.min(std.f32.abs(lw - lm), std.f32.abs(le - lm))
+                if dn >= ds { (x, y - 1u64, dn, tm) } else { (x, y + 1u64, ds, tm) }
+            } else {
+                let dw = std.f32.abs(lw - lm)
+                let de = std.f32.abs(le - lm)
+                let tm = std.f32.min(std.f32.abs(ln - lm), std.f32.abs(ls - lm))
+                if dw >= de { (x - 1u64, y, dw, tm) } else { (x + 1u64, y, de, tm) }
+            }
+
+            // Skip isolated 1px spikes where neither neighbor along the edge matches the center.
+            if tan_min > diff_n * 0.85 { continue }
+
+            let contrast = std.f32.clamp(diff_n / std.f32.max(1.0, rng), 0.0, 1.0)
+            let blend = std.f32.clamp(contrast * 0.42, 0.0, 0.44)
+            let inv = 1.0 - blend
+            let dp = (row + x) * 4u64
+            let sp = (nb_y * w + nb_x) * 4u64
+            fb.rgba[dp] = std.f32.clamp(s[dp].to_f32() * inv + s[sp].to_f32() * blend, 0.0, 255.0).to_u8()
+            fb.rgba[dp + 1u64] = std.f32.clamp(s[dp + 1u64].to_f32() * inv + s[sp + 1u64].to_f32() * blend, 0.0, 255.0).to_u8()
+            fb.rgba[dp + 2u64] = std.f32.clamp(s[dp + 2u64].to_f32() * inv + s[sp + 2u64].to_f32() * blend, 0.0, 255.0).to_u8()
+        }
+    }
 }
 
 /// Renders `mesh` with software Z-buffering, layer-cut Z clipping, shading modes, and DFM overlays.
@@ -345,6 +412,10 @@ pub fn render_mesh_3d(
                 draw_line_3d(mut fb, vp, pe.0, pe.1, 255u8, 48u8, 210u8, 0.95)
             }
         }
+    }
+
+    if opts.antialias {
+        apply_fxaa_lite(mut fb)
     }
 
     fb

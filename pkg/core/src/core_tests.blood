@@ -311,16 +311,48 @@ test "demo map builds cleanly for all plaque shapes" {
     assert plan2.bands.len() >= 5u64
 }
 
+test "rotated projection aligns bearing vector onto +Y and meshes cleanly" {
+    let center = GeoCoord.new(40.7580, -73.9855)
+    let bearing = 29.0
+    let sn = std.f64.sin(bearing * DEG_TO_RAD)
+    let cs = std.f64.cos(bearing * DEG_TO_RAD)
+    let nne = unproject_m(center, 100.0 * sn, 100.0 * cs)
+    let (rx, ry) = project_rotated_m(center, nne, bearing)
+    assert std.f64.abs(rx) < 0.05
+    assert std.f64.abs(ry - 100.0) < 0.05
+
+    let map = sample_demo_map(center)
+    let cfg = BuildConfig {
+        center
+        radius_m: 420.0
+        size_mm: 80.0
+        cell_mm: 0.55
+        bearing_deg: bearing
+        shape: .Rounded
+        title: "NYC"
+        ..BuildConfig {}
+    }
+    cfg.validate()?
+    let (hf, plan, _) = build_heightfield(map, cfg)
+    assert plan.bands.len() == 5u64
+    let _ = sanitize_heightfield(mut hf, cfg.profile)
+    let r = verify_mesh(mesh_heightfield(hf), cfg.profile)
+    assert r.passed
+}
+
 test "swap plan recolor switches palette without rebuilding geometry" {
     let center = GeoCoord.new(40.7580, -73.9855)
     let map = sample_demo_map(center)
     let cfg = BuildConfig { center, size_mm: 70.0, cell_mm: 0.65, theme: .ClassicCarto, ..BuildConfig {} }
     let (_, plan, _) = build_heightfield(map, cfg)
+    assert plan.bands.len() == 5u64
     let orig_water = plan.bands[0].rgb
     plan.recolor(.Monochrome)
-    let (_, _, _, _, _, _) = ColorTheme.Monochrome.band_colors()
+    let (m_water, _, _, _, m_bldg, m_frame) = ColorTheme.Monochrome.band_colors()
     assert plan.bands[0].rgb != orig_water
-    assert plan.bands[0].rgb == Rgb.new(46u8, 48u8, 52u8)
+    assert plan.bands[0].rgb == m_water
+    assert plan.bands[3].rgb == m_frame
+    assert plan.bands[4].rgb == m_bldg
 }
 
 test "font layout enforces printable stroke width" {

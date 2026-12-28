@@ -52,10 +52,10 @@ pub fn mm_to_layers(mm: f64, layer_height_mm: f64) -> u16 {
 
 /// Computes an effective cell size so the grid stays crisp and fast to mesh.
 pub fn effective_cell_mm(size_mm: f64, requested_cell_mm: f64) -> f64 {
-    let req = if std.f64.is_finite(requested_cell_mm) && requested_cell_mm > 0.05 { requested_cell_mm } else { 0.35 }
-    let min_for_cap = size_mm / 520.0
+    let req = if std.f64.is_finite(requested_cell_mm) && requested_cell_mm > 0.05 { requested_cell_mm } else { 0.26 }
+    let min_for_cap = size_mm / 660.0
     let max_for_detail = size_mm / 160.0
-    std.f64.clamp(req, std.f64.max(0.18, min_for_cap), std.f64.max(0.30, max_for_detail))
+    std.f64.clamp(req, std.f64.max(0.16, min_for_cap), std.f64.max(0.30, max_for_detail))
 }
 
 priv fn inside_plaque_shape(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueShape) -> bool {
@@ -143,14 +143,14 @@ priv fn point_in_ring(px: f64, py: f64, ring: [(f64, f64)]) -> bool {
     inside
 }
 
-priv fn project_ring(center: GeoCoord, radius_m: f64, map_w_mm: f64, map_h_mm: f64, ox_mm: f64, oy_mm: f64, ring: [GeoCoord]) -> Vec<(f64, f64)> {
+priv fn project_ring(center: GeoCoord, radius_m: f64, bearing_deg: f64, map_w_mm: f64, map_h_mm: f64, ox_mm: f64, oy_mm: f64, ring: [GeoCoord]) -> Vec<(f64, f64)> {
     let out: Vec<(f64, f64)> = Vec.with_capacity<(f64, f64)>(ring.len())
     let scale = std.f64.max(map_w_mm, map_h_mm) / (2.0 * radius_m)
     let cx = ox_mm + map_w_mm * 0.5
     let cy = oy_mm + map_h_mm * 0.5
     for c in ring {
-        let (east, north) = project_m(center, c)
-        out.push((cx + east * scale, cy + north * scale))
+        let (rx, ry) = project_rotated_m(center, c, bearing_deg)
+        out.push((cx + rx * scale, cy + ry * scale))
     }
     out
 }
@@ -284,9 +284,9 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
     let land_l = water_l + rel
     let park_l = land_l + rel
     let road_l = park_l + rel
-    let bldg_base_l = road_l + rel
-    let frame_extra_l = std.num.max<u16>(mm_to_layers(cfg.frame_extra_mm, lh), rel)
-    let frame_l = bldg_base_l + frame_extra_l
+    let frame_l = road_l + 1u16
+    // Keep all buildings and the embossed title strictly above the dark roads/frame band.
+    let bldg_base_l = frame_l + 1u16
     let label_l = frame_l + rel
     let max_bldg_l = std.num.max<u16>(mm_to_layers(cfg.max_height_mm, lh), bldg_base_l + rel * 2u16)
 
@@ -340,15 +340,15 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
 
     // 1. Water bodies (recessed below land level so rivers/lakes read crisply).
     for poly in map.water_polys {
-        let outer_p = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, poly.outer.view_of())
+        let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, poly.outer.view_of())
         let holes_p: Vec<Vec<(f64, f64)>> = []
         for hr in poly.holes {
-            holes_p.push(project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, hr.view_of()))
+            holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
         }
         rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), water_l, .Water, false)
     }
     for ww in map.waterways {
-        let pts = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, ww.points.view_of())
+        let pts = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, ww.points.view_of())
         let r_mm = std.f64.max(ww.width_m * 0.5 * scale_mm_per_m, min_feat_r)
         for i in 1u64..pts.len() {
             let a = pts[i - 1u64]
@@ -359,17 +359,17 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
 
     // 2. Parks and green spaces.
     for poly in map.parks {
-        let outer_p = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, poly.outer.view_of())
+        let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, poly.outer.view_of())
         let holes_p: Vec<Vec<(f64, f64)>> = []
         for hr in poly.holes {
-            holes_p.push(project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, hr.view_of()))
+            holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
         }
         rasterize_poly(mut hf, mask_inner.view_of(), outer_p.view_of(), holes_p.view_of(), park_l, .Park, false)
     }
 
     // 3. Roads (major + minor, guaranteed printable width >= min_feature_mm).
     for road in map.roads {
-        let pts = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, road.points.view_of())
+        let pts = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, road.points.view_of())
         let r_mm = std.f64.max(road.width_m * 0.5 * scale_mm_per_m, min_feat_r)
         let kind: FeatureKind = if road.major { .RoadMajor } else { .RoadMinor }
         for i in 1u64..pts.len() {
@@ -379,14 +379,14 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
         }
     }
 
-    // 4. Buildings (scaled from real heights, starting at bldg_base_l so every building pops above roads).
+    // 4. Buildings (scaled from real heights, starting at bldg_base_l so every building pops above roads/frame).
     let bldg_scale = std.f64.clamp(cfg.building_scale, 0.2, 5.0)
     let span_mm = std.f64.max(1.0, cfg.max_height_mm - bldg_base_l.to_f64() * lh)
     for b in map.buildings {
-        let outer_p = project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, b.outer.view_of())
+        let outer_p = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, b.outer.view_of())
         let holes_p: Vec<Vec<(f64, f64)>> = []
         for hr in b.holes {
-            holes_p.push(project_ring(cfg.center, cfg.radius_m, map_w, map_h, ox, oy, hr.view_of()))
+            holes_p.push(project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, hr.view_of()))
         }
         let raw_mm = b.height_m * scale_mm_per_m * 1.65 * bldg_scale
         let clamped_extra = std.f64.clamp(raw_mm, lh * rel.to_f64(), span_mm)
@@ -426,8 +426,8 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
 
     let _ = mask_plaque
 
-    // Build LayerSwapPlan aligned exactly to the quantized Z bands.
-    let (c_water, c_land, c_park, c_road, c_bldg, c_frame) = cfg.theme.band_colors()
+    // Build 5-band LayerSwapPlan aligned exactly to the quantized Z bands.
+    let (c_water, c_land, c_park, _, c_bldg, c_frame) = cfg.theme.band_colors()
     let peak_l = std.num.max<u16>(hf.max_layer(), label_l)
     let bands: Vec<SwapBand> = [
         SwapBand {
@@ -455,32 +455,22 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
             rgb: c_park
         },
         SwapBand {
-            name: "Roads"
+            name: "Roads & Frame"
             start_layer: park_l + 1u16
-            end_layer: road_l
-            start_z_mm: park_l.to_f64() * lh
-            end_z_mm: road_l.to_f64() * lh
-            rgb: c_road
-        },
-        SwapBand {
-            name: "Base Buildings & Frame"
-            start_layer: road_l + 1u16
             end_layer: frame_l
-            start_z_mm: road_l.to_f64() * lh
+            start_z_mm: park_l.to_f64() * lh
             end_z_mm: frame_l.to_f64() * lh
             rgb: c_frame
         },
-    ]
-    if peak_l > frame_l {
-        bands.push(SwapBand {
-            name: "Title & Skyline"
+        SwapBand {
+            name: "Buildings & Title"
             start_layer: frame_l + 1u16
             end_layer: peak_l
             start_z_mm: frame_l.to_f64() * lh
             end_z_mm: peak_l.to_f64() * lh
             rgb: c_bldg
-        })
-    }
+        },
+    ]
     let plan = LayerSwapPlan {
         layer_height_mm: lh
         total_layers: peak_l

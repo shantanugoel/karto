@@ -107,3 +107,43 @@ test "2D map viewport renders footprint overlay without tiles" {
     assert crop_exceeds_view(240u64, 180u64, center.lat, 15u32, 2000.0)
     assert !crop_exceeds_view(240u64, 180u64, center.lat, 15u32, 150.0)
 }
+
+test "camera pan_scaled shifts target and rotated map renders tiles and compass" {
+    let b = core.MeshBounds { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 100.0, max_y: 100.0, max_z: 10.0 }
+    let cam = OrbitCamera.fit_bounds(b)
+    let orig_t = cam.target
+    cam.pan_scaled(40.0, -25.0, 600.0)
+    assert cam.target.x != orig_t.x || cam.target.y != orig_t.y || cam.target.z != orig_t.z
+
+    let center = core.GeoCoord.new(40.7580, -73.9855)
+    let rot_coords = visible_tile_coords_rotated(240u64, 180u64, center, 15u32, 29.0)
+    let base_coords = visible_tile_coords(240u64, 180u64, center, 15u32)
+    assert rot_coords.len() >= base_coords.len()
+
+    // Empty tiles at 29 deg still render rotated graticule, crop overlay, and compass.
+    let empty_rot = render_map_viewport_rotated(240u64, 180u64, center, 15u32, 350.0, 29.0, .Rounded, [])
+    assert count_non_bg(empty_rot, 24u8, 30u8, 40u8) > 150u64
+
+    // Synthetic tile covering the center produces non-background rotated pixels.
+    let (wx, wy) = core.latlon_to_world_px(center, 15u32)
+    let tx = std.f64.floor(wx / 256.0).to_u32()
+    let ty = std.f64.floor(wy / 256.0).to_u32()
+    let rgba = Vec.filled<u8>(256u64 * 256u64 * 4u64, 180u8)
+    let tile = CachedMapTile { z: 15u32, x: tx, y: ty, w: 256u32, h: 256u32, rgba: move rgba }
+    let tiled_rot = render_map_viewport_rotated(240u64, 180u64, center, 15u32, 350.0, 29.0, .Rect, [move tile])
+    assert tiled_rot.rgba != empty_rot.rgba
+}
+
+test "antialias pass runs cleanly on 3D mesh" {
+    let center = core.GeoCoord.new(35.6595, 139.7005)
+    let map = core.sample_demo_map(center)
+    let cfg = core.BuildConfig { center, radius_m: 400.0, size_mm: 80.0, cell_mm: 0.8, title: "AA", ..core.BuildConfig {} }
+    let (hf, plan, _) = core.build_heightfield(map, cfg)
+    let _ = core.sanitize_heightfield(mut hf, cfg.profile)
+    let mesh = core.mesh_heightfield(hf)
+    let report = core.verify_mesh(mesh, cfg.profile)
+    let cam = OrbitCamera.fit_bounds(mesh.bounds())
+    let raw = render_mesh_3d(160u64, 120u64, mesh, .Some(report), .Some(plan), cam, Render3dOpts { antialias: false, ..Render3dOpts {} })
+    let aa = render_mesh_3d(160u64, 120u64, mesh, .Some(report), .Some(plan), cam, Render3dOpts { antialias: true, ..Render3dOpts {} })
+    assert raw.rgba != aa.rgba
+}
