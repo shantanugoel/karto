@@ -70,7 +70,7 @@ pub fn RegionShape.label(s: RegionShape) -> str {
         .Circle => "Circle"
         .Hexagon => "Hex"
         .Octagon => "Oct"
-        .Boundary => "City"
+        .Boundary => "Region"
     }
 }
 
@@ -88,7 +88,7 @@ pub fn RegionShape.from_name(name: str) -> Option<RegionShape> {
         .Some(.Hexagon)
     } else if low == "oct" || low == "octagon" || low == "Oct" || low == "Octagon" {
         .Some(.Octagon)
-    } else if low == "city" || low == "boundary" || low == "Boundary" {
+    } else if low == "region" || low == "Region" || low == "city" || low == "boundary" || low == "Boundary" {
         .Some(.Boundary)
     } else {
         .None

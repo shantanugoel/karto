@@ -857,10 +857,10 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     let om = outer_mode_from_idx(s.outer_mode_idx)
                     upd.outer_mode = om
                     s.active_mask = .Some(move upd)
-                    s.status_msg = "City boundary mounted (${om.label()})."
+                    s.status_msg = "Region boundary mounted (${om.label()})."
                 } else {
                     s.pending_io = .FetchBoundary
-                    s.status_msg = "Fetching city boundary for '${s.boundary_query}'..."
+                    s.status_msg = "Fetching region boundary for '${s.boundary_query}'..."
                 }
                 s.status_is_err = false
             } else {
@@ -1589,7 +1589,7 @@ priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
             let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
             let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
             ui.kit.segments(mut v, "reg_r1", r1, r1_idx, 330.0, .Dark, |i| .SetRegionShape(i))
-            let r2: [str; 4] = ["Hex", "Oct", "City", "Draw"]
+            let r2: [str; 4] = ["Hex", "Oct", "Region", "Draw"]
             let r2_idx = if s.region_idx >= 4u64 && s.region_idx <= 7u64 { s.region_idx - 4u64 } else { 99u64 }
             ui.kit.segments(mut v, "reg_r2", r2, r2_idx, 330.0, .Dark, |i| .SetRegionShape(i + 4u64))
 
@@ -1609,7 +1609,7 @@ priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
                     })
                 } else {
                     v.row("cmask_act", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        ui.kit.button(mut v, "mget", "Get City Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FetchCurrentBoundary)
+                        ui.kit.button(mut v, "mget", "Get Region Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FetchCurrentBoundary)
                         ui.kit.button(mut v, "mdrw", "Draw Shape", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .StartDrawCutout)
                     })
                 }
@@ -1674,7 +1674,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
             let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
             ui.kit.segments(mut v, "areg1", r1, r1_idx, 330.0, .Dark, |i| .SetRegionShape(i))
-            let r2: [str; 4] = ["Hex", "Oct", "City", "Draw"]
+            let r2: [str; 4] = ["Hex", "Oct", "Region", "Draw"]
             let r2_idx = if s.region_idx >= 4u64 && s.region_idx <= 7u64 { s.region_idx - 4u64 } else { 99u64 }
             ui.kit.segments(mut v, "areg2", r2, r2_idx, 330.0, .Dark, |i| .SetRegionShape(i + 4u64))
         }
@@ -1729,7 +1729,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
                 ui.kit.segments(mut v, "outer_m", outer_lbls, s.outer_mode_idx, 198.0, .Dark, |i| .SetOuterMode(i))
                 ui.kit.button(mut v, "m_inv", if s.mask_exclude { "Excl" } else { "Keep" }, ui.kit.ButtonStyle { kind: if s.mask_exclude { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleMaskExclude)
                 if s.active_mask is .None && s.draft_mask_pts.len() == 0u64 {
-                    ui.kit.button(mut v, "m_fetch", "City", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FetchCurrentBoundary)
+                    ui.kit.button(mut v, "m_fetch", "Region", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FetchCurrentBoundary)
                 } else if s.draft_mask_pts.len() >= 3u64 {
                     ui.kit.button(mut v, "m_fin", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FinishDraftMask)
                 }
@@ -1793,7 +1793,7 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             ui.kit.button(mut v, "lb", "Bldg", ui.kit.ButtonStyle { kind: if s.show_buildings { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleBuildings)
             ui.kit.button(mut v, "lp", "Parks", ui.kit.ButtonStyle { kind: if s.show_parks { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleParks)
             ui.kit.button(mut v, "lw", "Water", ui.kit.ButtonStyle { kind: if s.show_water { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleWater)
-            ui.kit.button(mut v, "tr", if s.use_terrain { "Hills: ON" } else { "Hills" }, ui.kit.ButtonStyle { kind: if s.use_terrain { .Primary } else { .Ghost }, size: .Sm }, .Dark, .ToggleTerrain)
+            ui.kit.button(mut v, "tr", "Hills", ui.kit.ButtonStyle { kind: if s.use_terrain { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleTerrain)
             ui.kit.button(mut v, "am", if s.ams_4color { "4-AMS" } else { "5-Band" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ToggleAms4Color)
         })
 
@@ -2243,7 +2243,7 @@ priv fn run_job_worker(
                     mapdata.search_places(query, mapdata.FetchOpts { timeout_s: 12u64, ..mapdata.FetchOpts.default() })?
                 } catch {
                     _ => {
-                        let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Could not fetch city boundary." })
+                        let _ = tx.try_send(.BoundaryResult { seq, query, hit: .None, err: "Could not fetch region boundary." })
                         continue
                     }
                 }
