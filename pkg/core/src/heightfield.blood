@@ -89,6 +89,32 @@ priv fn inside_plaque_shape(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueSha
     }
 }
 
+priv fn inside_region_geom(dx: f64, dy: f64, half: f64, rs: RegionShape) -> bool {
+    let ax = std.f64.abs(dx)
+    let ay = std.f64.abs(dy)
+    if ax > half || ay > half { return false }
+    match rs {
+        .Rect | .Fill | .Boundary => true
+        .Circle => (dx * dx + dy * dy) <= (half * half)
+        .Rounded => {
+            let r = half * 0.16
+            let inner = half - r
+            if ax <= inner || ay <= inner {
+                true
+            } else {
+                let cx = ax - inner
+                let cy = ay - inner
+                (cx * cx + cy * cy) <= (r * r)
+            }
+        }
+        .Hexagon => {
+            let apothem = half * 0.8660254037844386
+            ay <= apothem && (ay + 1.7320508075688772 * ax) <= (2.0 * apothem)
+        }
+        .Octagon => (ax + ay) <= (half * 1.4142135623730951)
+    }
+}
+
 priv fn inside_inner_map(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueShape, frame_mm: f64, banner_h_mm: f64) -> bool {
     let half = size_mm * 0.5
     let inner_r = std.f64.max(5.0, half - frame_mm)
@@ -316,7 +342,7 @@ pub fn build_heightfield_with_terrain(
     let is_rect_like = (cfg.shape is .Rect) || (cfg.shape is .Rounded)
     let want_title = !cutout_mode && cfg.title.trim().len() > 0 && is_rect_like && cfg.show_frame
     let has_custom_sub = cfg.subtitle.trim().len() > 0u64
-    let want_coords = want_title && (has_custom_sub || (cfg.show_coords && actual_size >= 90.0))
+    let want_coords = want_title && cfg.show_coords && (has_custom_sub || actual_size >= 90.0)
     let banner_h_mm = if want_coords {
         std.f64.clamp(actual_size * 0.145, 11.5, 17.5)
     } else if want_title {
@@ -510,6 +536,60 @@ pub fn build_heightfield_with_terrain(
                 }
             }
         }
+    } else if !(cfg.region_shape is .Fill) && !(cfg.region_shape is .Boundary) {
+        // Inset geometric region mounted cleanly on the chosen base board shape.
+        let icx = ox + map_w * 0.5
+        let icy = oy + map_h * 0.5
+        let reg_half = std.f64.min(map_w, map_h) * 0.42
+        let reg_selected = Vec.filled<bool>(n_cells, false)
+        for y in 0u64..dim {
+            let py = (y.to_f64() + 0.5) * cell_mm
+            let row = y * dim
+            for x in 0u64..dim {
+                let idx = row + x
+                if !mask_inner[idx] { continue }
+                let px = (x.to_f64() + 0.5) * cell_mm
+                if inside_region_geom(px - icx, py - icy, reg_half, cfg.region_shape) {
+                    reg_selected[idx] = true
+                } else {
+                    hf.layers[idx] = water_l
+                    hf.kinds[idx] = FeatureKind.Water.to_u8()
+                    mask_inner[idx] = false
+                }
+            }
+        }
+        let dim_i = dim.to_i64()
+        let reach: i64 = 2
+        for y in 0u64..dim {
+            let yi = y.to_i64()
+            let row = y * dim
+            for x in 0u64..dim {
+                let idx = row + x
+                if !reg_selected[idx] { continue }
+                let xi = x.to_i64()
+                let near_edge = false
+                for dy in -reach..=reach {
+                    if near_edge { break }
+                    for dx in -reach..=reach {
+                        let nx = xi + dx
+                        let ny = yi + dy
+                        if nx < 0 || ny < 0 || nx >= dim_i || ny >= dim_i {
+                            near_edge = true
+                            break
+                        }
+                        if !reg_selected[ny.to_u64() * dim + nx.to_u64()] {
+                            near_edge = true
+                            break
+                        }
+                    }
+                }
+                if near_edge {
+                    hf.layers[idx] = frame_l
+                    hf.kinds[idx] = FeatureKind.Frame.to_u8()
+                    mask_inner[idx] = false
+                }
+            }
+        }
     }
 
     // 1. Water bodies (recessed below land level so rivers/lakes read crisply).
@@ -545,10 +625,16 @@ pub fn build_heightfield_with_terrain(
         }
     }
 
-    // 3. Roads (major + minor, guaranteed printable width >= min_feature_mm).
+    // 3. Roads filtered by hierarchy tier (Highway / Arterial / Local / Path), guaranteed printable width.
     if cfg.show_roads {
         for road in map.roads {
-            if !road.major && (!cfg.show_minor_roads || eff_simp >= 2u8) { continue }
+            let allow_road = match road.class {
+                .Highway => cfg.road_highways
+                .Arterial => cfg.road_arterials
+                .Local => cfg.road_local && cfg.show_minor_roads
+                .Path => cfg.road_paths && cfg.show_minor_roads
+            }
+            if !allow_road { continue }
             let pts = project_ring(cfg.center, cfg.radius_m, cfg.bearing_deg, map_w, map_h, ox, oy, road.points.view_of())
             let r_mm = std.f64.max(road.width_m * 0.5 * scale_mm_per_m, min_feat_r)
             let kind: FeatureKind = if road.major { .RoadMajor } else { .RoadMinor }

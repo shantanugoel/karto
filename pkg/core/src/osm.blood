@@ -7,11 +7,12 @@ pub struct OsmBuilding {
     pub height_m: f64
 }
 
-/// Parsed OSM linear road or waterway with width in meters.
+/// Parsed OSM linear road or waterway with width in meters and hierarchy tier.
 pub struct OsmRoad {
     pub points: Vec<GeoCoord>
     pub width_m: f64
     pub major: bool
+    pub class: RoadClass = .Local
 }
 
 /// Parsed OSM area polygon (water body or park) with optional inner holes.
@@ -148,21 +149,21 @@ priv fn stitch_rings(segments: Vec<Vec<GeoCoord>>) -> Vec<Vec<GeoCoord>> {
     rings
 }
 
-priv fn road_spec(hw: str) -> Option<(f64, bool)> {
+priv fn road_spec(hw: str) -> Option<(f64, bool, RoadClass)> {
     if hw == "motorway" || hw == "trunk" {
-        .Some((14.0, true))
+        .Some((14.0, true, .Highway))
+    } else if hw == "motorway_link" || hw == "trunk_link" {
+        .Some((9.0, true, .Highway))
     } else if hw == "primary" {
-        .Some((12.0, true))
+        .Some((12.0, true, .Arterial))
     } else if hw == "secondary" {
-        .Some((10.0, true))
-    } else if hw == "tertiary" {
-        .Some((8.0, true))
-    } else if hw == "residential" || hw == "unclassified" || hw == "living_street" || hw == "service" {
-        .Some((6.0, false))
-    } else if hw == "motorway_link" || hw == "trunk_link" || hw == "primary_link" || hw == "secondary_link" {
-        .Some((7.0, true))
-    } else if hw == "pedestrian" || hw == "footway" || hw == "path" || hw == "cycleway" {
-        .Some((3.0, false))
+        .Some((10.0, true, .Arterial))
+    } else if hw == "tertiary" || hw == "primary_link" || hw == "secondary_link" || hw == "tertiary_link" {
+        .Some((8.0, true, .Arterial))
+    } else if hw == "residential" || hw == "unclassified" || hw == "living_street" {
+        .Some((6.0, false, .Local))
+    } else if hw == "service" || hw == "pedestrian" || hw == "footway" || hw == "path" || hw == "cycleway" {
+        .Some((3.5, false, .Path))
     } else {
         .None
     }
@@ -247,12 +248,12 @@ pub fn parse_overpass_json(json_str: str) -> OsmMap fails { CoreError } {
             out.water_polys.push(OsmPolygon { outer: move pts, holes: [] })
         } else if ww == "river" || ww == "canal" || ww == "stream" {
             let w_m = if ww == "river" { 16.0 } else if ww == "canal" { 10.0 } else { 4.5 }
-            out.waterways.push(OsmRoad { points: move pts, width_m: w_m, major: ww == "river" })
+            out.waterways.push(OsmRoad { points: move pts, width_m: w_m, major: ww == "river", class: .Arterial })
         } else if (leis == "park" || leis == "garden" || leis == "nature_reserve" || lu == "forest" || lu == "grass" || lu == "meadow" || lu == "recreation_ground" || nat == "wood" || nat == "grassland") && pts.len() >= 3u64 {
             out.parks.push(OsmPolygon { outer: move pts, holes: [] })
         } else if hw.len() > 0 {
-            if road_spec(hw) is .Some((width_m, major)) {
-                out.roads.push(OsmRoad { points: move pts, width_m, major })
+            if road_spec(hw) is .Some((width_m, major, class)) {
+                out.roads.push(OsmRoad { points: move pts, width_m, major, class })
             }
         }
     }
@@ -444,6 +445,7 @@ pub fn sample_demo_map(center: GeoCoord) -> OsmMap {
         ]
         width_m: 38.0
         major: true
+        class: .Arterial
     })
 
     // Small pond in the central park.
@@ -469,13 +471,14 @@ pub fn sample_demo_map(center: GeoCoord) -> OsmMap {
         holes: []
     })
 
-    // Major avenues & diagonal boulevard.
+    // Highway corridor + major avenues + local cross-streets + pedestrian path.
     let ave_xs: [f64; 4] = [-290.0, -80.0, 110.0, 290.0]
     for x in ave_xs {
         m.roads.push(OsmRoad {
             points: [unproject_m(center, x, -440.0), unproject_m(center, x, 440.0)]
             width_m: 15.0
             major: true
+            class: if x == -80.0 { .Highway } else { .Arterial }
         })
     }
     let ave_ys: [f64; 4] = [-270.0, -60.0, 130.0, 290.0]
@@ -484,21 +487,31 @@ pub fn sample_demo_map(center: GeoCoord) -> OsmMap {
             points: [unproject_m(center, -440.0, y), unproject_m(center, 440.0, y)]
             width_m: 13.0
             major: true
+            class: .Arterial
         })
     }
-    // Minor cross-streets.
+    // Minor local cross-streets.
     let minor_ys: [f64; 2] = [35.0, 210.0]
     for y in minor_ys {
         m.roads.push(OsmRoad {
             points: [unproject_m(center, -65.0, y), unproject_m(center, 420.0, y)]
             width_m: 7.5
             major: false
+            class: .Local
         })
     }
+    // Pedestrian park path.
+    m.roads.push(OsmRoad {
+        points: [unproject_m(center, -260.0, 60.0), unproject_m(center, -110.0, 200.0)]
+        width_m: 4.5
+        major: false
+        class: .Path
+    })
     m.roads.push(OsmRoad {
         points: [unproject_m(center, -420.0, -40.0), unproject_m(center, 420.0, 310.0)]
         width_m: 11.0
         major: true
+        class: .Highway
     })
 
     // Courtyard landmark building.

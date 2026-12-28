@@ -16,6 +16,12 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  --bearing DEG       Rotate map CCW in degrees (default: 0)\n")
     msg.push("  --size MM           Plaque outer size in mm (default: 120)\n")
     msg.push("  --shape S           rect | rounded | circle | hex | oct (default: rounded)\n")
+    msg.push("  --region-shape S    Inset region on base: fill | rect | rounded | circle | hex | oct\n")
+    msg.push("  --roads LEVEL       off | highways | main | streets | all (default: streets)\n")
+    msg.push("  --no-highways       Exclude highways / trunk roads\n")
+    msg.push("  --no-main-roads     Exclude primary/secondary/tertiary arterials\n")
+    msg.push("  --no-local-roads    Exclude residential/local streets\n")
+    msg.push("  --paths             Include pedestrian/footway/cycleway/service paths\n")
     msg.push("  --simplify M        auto | off | light | strong (default: auto)\n")
     msg.push("  --outer M           base | flat | cutout | board for --use-boundary (default: base)\n")
     msg.push("  --use-boundary      Mask plaque to Nominatim place boundary polygon\n")
@@ -39,7 +45,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  --light L           Preview lighting: studio | golden | noir (default: studio)\n")
     msg.push("  --z-swap            Preview single-extruder Z-band colors instead of AMS\n")
     msg.push("  --5color            Use 5-band swaps (separate green Parks slot)\n")
-    msg.push("  --no-coords         Omit coordinates subtitle on nameplate banner\n")
+    msg.push("  --no-subtitle       Omit subtitle line (both custom subtitle and GPS coords)\n")
+    msg.push("  --no-coords         Alias for --no-subtitle\n")
     msg.push("  --no-bevel          Disable 45-degree chamfered outer frame bezel\n")
     msg.push("  --out FILE.stl      Output binary STL path (default: map.stl)\n")
     msg.push("  --input FILE.json   Load offline Overpass JSON fixture instead of fetching\n")
@@ -226,11 +233,16 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
     let bearing_deg: f64 = 0.0
     let size_mm: f64 = 120.0
     let shape = core.PlaqueShape.Rounded
+    let region_shape = core.RegionShape.Fill
     let simplify = core.SimplifyMode.Auto
     let outer_mode = core.OuterMode.RecessedBase
     let use_boundary = false
     let show_buildings = true
     let show_minor_roads = true
+    let road_highways = true
+    let road_arterials = true
+    let road_local = true
+    let road_paths = false
     let active_mask: Option<core.AreaMask> = .None
     let show_frame = true
     let nozzle: f64 = 0.4
@@ -280,6 +292,35 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
                 shape = core.PlaqueShape.from_name(v) ?? shape
                 i = i + 2u64
             } else { i = i + 1u64 }
+        } else if a == "--region-shape" {
+            if flag_val(args, i) is .Some(v) {
+                region_shape = core.RegionShape.from_name(v) ?? region_shape
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if a == "--roads" {
+            if flag_val(args, i) is .Some(v) {
+                let lv = v.trim()
+                if lv == "off" || lv == "none" {
+                    road_highways = false; road_arterials = false; road_local = false; road_paths = false
+                } else if lv == "highways" || lv == "hwy" {
+                    road_highways = true; road_arterials = false; road_local = false; road_paths = false
+                } else if lv == "main" || lv == "major" || lv == "arterials" {
+                    road_highways = true; road_arterials = true; road_local = false; road_paths = false
+                } else if lv == "all" || lv == "paths" {
+                    road_highways = true; road_arterials = true; road_local = true; road_paths = true
+                } else {
+                    road_highways = true; road_arterials = true; road_local = true; road_paths = false
+                }
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        } else if a == "--no-highways" {
+            road_highways = false; i = i + 1u64
+        } else if a == "--no-main-roads" {
+            road_arterials = false; i = i + 1u64
+        } else if a == "--no-local-roads" {
+            road_local = false; i = i + 1u64
+        } else if a == "--paths" {
+            road_paths = true; i = i + 1u64
         } else if a == "--simplify" {
             if flag_val(args, i) is .Some(v) {
                 simplify = core.SimplifyMode.from_name(v) ?? simplify
@@ -340,7 +381,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             semantic_colors = false; i = i + 1u64
         } else if a == "--5color" {
             ams_4color = false; i = i + 1u64
-        } else if a == "--no-coords" {
+        } else if a == "--no-coords" || a == "--no-subtitle" {
             show_coords = false; i = i + 1u64
         } else if a == "--no-bevel" {
             bevel_frame = false; i = i + 1u64
@@ -454,6 +495,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             size_mm
             cell_mm: core.effective_cell_mm(size_mm, 0.26)
             shape
+            region_shape
             show_frame
             bevel_frame
             building_scale: b_scale
@@ -461,7 +503,12 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             bearing_deg
             simplify
             show_buildings
+            show_roads: road_highways || road_arterials || road_local || road_paths
             show_minor_roads
+            road_highways
+            road_arterials
+            road_local
+            road_paths
             ams_4color
             show_coords
             use_terrain

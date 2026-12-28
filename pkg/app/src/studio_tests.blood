@@ -352,5 +352,29 @@ test "Simple Auto mode is default and toggles cleanly with Advanced" {
     assert shape_from_idx(st.shape_idx) is .Hexagon
     studio_on_pure(mut st, .StartDrawCutout)
     assert st.map_tool_idx == 2u64
+
+    // Orthogonal Base + Region selection + granular road toggles + subtitle disable.
+    studio_on_pure(mut st, .SetBaseType(0u64)) // Plaque
+    studio_on_pure(mut st, .SetShape(0u64)) // Rect base
+    studio_on_pure(mut st, .SetRegionShape(3u64)) // Circle inset on Rect base
+    let cfg = st.current_config()
+    assert cfg.shape is .Rect
+    assert cfg.region_shape is .Circle
+
+    studio_on_pure(mut st, .ToggleRoadLocal)
+    assert !st.road_local
+    studio_on_pure(mut st, .ToggleRoadPaths)
+    assert st.road_paths
+    studio_on_pure(mut st, .ToggleCoords)
+    assert !st.show_coords
+    let cfg2 = st.current_config()
+    assert !cfg2.show_coords
+    assert !cfg2.road_local
+    assert cfg2.road_paths
+
+    // Draw both Simple (Auto) and Advanced cleanly at 1040x680 and 1340x860.
     let _ = scene_min.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+    let scene_def = ui.Scene.open<StudioMsg>(512u64, 1340.0, 860.0)
+    let _ = st.update_viewport_size(1340.0, 860.0, 2.0)
+    let _ = scene_def.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
 }

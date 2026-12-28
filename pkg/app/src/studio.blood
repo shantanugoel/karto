@@ -32,6 +32,8 @@ pub enum StudioMsg {
     FieldMultiClick { target: TextFieldId, clicks: u32 }
     ApplyPreset(u64)
     ApplyProductStyle(u64)
+    SetBaseType(u64)
+    SetRegionShape(u64)
     SetUiMode(u64)
     SetQuickSize(f32)
     ZoomIn
@@ -66,6 +68,10 @@ pub enum StudioMsg {
     ToggleBuildings
     ToggleRoads
     ToggleMinorRoads
+    ToggleRoadHighways
+    ToggleRoadArterials
+    ToggleRoadLocal
+    ToggleRoadPaths
     ToggleParks
     ToggleWater
     ToggleTerrain
@@ -157,9 +163,10 @@ pub struct TileReq {
     pub refresh: bool
 }
 
-/// Single decoded map tile streamed back to the UI thread.
-pub struct TileRes {
-    pub tile: render.CachedMapTile
+/// Tile worker message streamed back to the UI thread.
+pub enum TileRes {
+    Loaded { tile: render.CachedMapTile }
+    BatchDone
 }
 
 pub struct StudioState {
@@ -193,6 +200,8 @@ pub struct StudioState {
     pub lock_area: bool = false
     pub bearing_deg: f32 = 0.0
     pub shape_idx: u64 = 1u64 // 0=Rect, 1=Rounded, 2=Circle, 3=Hex, 4=Oct
+    pub base_idx: u64 = 0u64 // 0=Plaque, 1=Coaster, 2=2x2 Art, 3=None (Free)
+    pub region_idx: u64 = 0u64 // 0=Fill, 1=Rect, 2=Round, 3=Circle, 4=Hex, 5=Oct, 6=City, 7=Draw
     pub product_idx: u64 = 0u64 // 0=Plaque, 1=Coaster, 2=Hills, 3=Cutout, 4=2x2
     pub advanced_ui: bool = false
     pub auto_mode: bool = true
@@ -205,6 +214,10 @@ pub struct StudioState {
     pub show_buildings: bool = true
     pub show_roads: bool = true
     pub show_minor_roads: bool = true
+    pub road_highways: bool = true
+    pub road_arterials: bool = true
+    pub road_local: bool = true
+    pub road_paths: bool = false
     pub show_parks: bool = true
     pub show_water: bool = true
     pub use_terrain: bool = false
@@ -374,6 +387,18 @@ pub fn outer_mode_from_idx(idx: u64) -> core.OuterMode {
     }
 }
 
+pub fn region_shape_from_idx(idx: u64) -> core.RegionShape {
+    match idx {
+        1u64 => .Rect
+        2u64 => .Rounded
+        3u64 => .Circle
+        4u64 => .Hexagon
+        5u64 => .Octagon
+        6u64 | 7u64 => .Boundary
+        _ => .Fill
+    }
+}
+
 pub fn StudioState.current_profile(s: StudioState) -> core.PrinterProfile {
     core.PrinterProfile.for_nozzle(nozzle_from_idx(s.nozzle_idx), layer_from_idx(s.layer_idx))
 }
@@ -385,20 +410,29 @@ pub fn StudioState.current_config(s: StudioState) -> core.BuildConfig {
     } else {
         .None
     }
+    let free_geom = s.base_idx == 3u64 && s.region_idx >= 1u64 && s.region_idx <= 5u64
+    let eff_shape = if free_geom { shape_from_idx(s.region_idx - 1u64) } else { shape_from_idx(s.shape_idx) }
+    let eff_region = if free_geom || s.base_idx == 2u64 { core.RegionShape.Fill } else { region_shape_from_idx(s.region_idx) }
+    let eff_title = if free_geom || s.base_idx == 2u64 || s.base_idx == 1u64 { "" } else { s.title_field.value.clone() }
     core.BuildConfig {
         center: s.center
         radius_m: s.radius_m.to_f64()
         size_mm: s.size_mm.to_f64()
         cell_mm: core.effective_cell_mm(s.size_mm.to_f64(), detail_cell_mm(s.detail_idx))
-        shape: shape_from_idx(s.shape_idx)
+        shape: eff_shape
+        region_shape: eff_region
         show_frame: s.show_frame
         building_scale: s.building_scale.to_f64()
         max_height_mm: s.max_height_mm.to_f64()
         bearing_deg: s.bearing_deg.to_f64()
         simplify: simplify_from_idx(s.simplify_idx)
         show_buildings: s.show_buildings
-        show_roads: s.show_roads
-        show_minor_roads: s.show_minor_roads
+        show_roads: s.road_highways || s.road_arterials || s.road_local || s.road_paths
+        show_minor_roads: s.road_local || s.road_paths
+        road_highways: s.road_highways
+        road_arterials: s.road_arterials
+        road_local: s.road_local
+        road_paths: s.road_paths
         show_parks: s.show_parks
         show_water: s.show_water
         ams_4color: s.ams_4color
@@ -408,7 +442,7 @@ pub fn StudioState.current_config(s: StudioState) -> core.BuildConfig {
         subtitle: s.subtitle_field.value.clone()
         marker_pin: s.marker_pin
         mask: move mask_copy
-        title: s.title_field.value.clone()
+        title: eff_title
         profile: prof
         theme: theme_from_idx(s.theme_idx)
         ..core.BuildConfig {}
@@ -536,10 +570,16 @@ priv fn build_map_overlay(s: StudioState) -> render.MapOverlay {
             rings.push(p.clone())
         }
     }
+    let ov_region = if s.base_idx == 3u64 || s.base_idx == 2u64 || s.region_idx == 0u64 || s.region_idx >= 6u64 {
+        core.RegionShape.Fill
+    } else {
+        region_shape_from_idx(s.region_idx)
+    }
     render.MapOverlay {
         mask_rings: move rings
         draft_pts: s.draft_mask_pts.clone()
         marker_pin: s.marker_pin
+        region_shape: ov_region
         tile_grid: s.tile_grid
         exclude
         cutout
@@ -620,6 +660,7 @@ priv fn select_suggestion(mut s: StudioState, idx: u64) {
             exclude: false
             outer_mode: outer_mode_from_idx(s.outer_mode_idx)
         })
+        s.region_idx = 6u64
         s.mask_exclude = false
         s.status_is_err = false
         s.status_msg = "Selected '${hit.short_name}' boundary. Pick Base/Flat/Cutout or Clear Mask, then Build 3D Map."
@@ -716,10 +757,126 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .SetQuickSize(sz) => {
             s.size_mm = sz
         }
+        .SetBaseType(idx) => {
+            s.base_idx = idx
+            match idx {
+                0u64 => {
+                    s.product_idx = 0u64
+                    s.size_mm = 180.0
+                    s.show_frame = true
+                    s.show_buildings = true
+                    s.max_height_mm = 14.0
+                    s.tile_grid = 1u64
+                    if s.outer_mode_idx == 2u64 {
+                        s.outer_mode_idx = 3u64
+                        if s.active_mask is .Some(m) {
+                            let upd = m.clone()
+                            upd.outer_mode = .Mounted
+                            s.active_mask = .Some(move upd)
+                        }
+                    }
+                    s.status_is_err = false
+                    s.status_msg = "Plaque base: pick Base Shape and Region on Base below."
+                }
+                1u64 => {
+                    s.product_idx = 1u64
+                    s.size_mm = 98.0
+                    s.show_frame = true
+                    s.show_buildings = false
+                    s.max_height_mm = 4.6
+                    s.use_terrain = false
+                    s.tile_grid = 1u64
+                    if s.outer_mode_idx == 2u64 {
+                        s.outer_mode_idx = 3u64
+                        if s.active_mask is .Some(m) {
+                            let upd = m.clone()
+                            upd.outer_mode = .Mounted
+                            s.active_mask = .Some(move upd)
+                        }
+                    }
+                    s.status_is_err = false
+                    s.status_msg = "Coaster base (98 mm flat-topped): pick Base Shape and Region below."
+                }
+                2u64 => {
+                    s.product_idx = 4u64
+                    s.shape_idx = 0u64
+                    s.region_idx = 0u64
+                    s.active_mask = .None
+                    s.size_mm = 200.0
+                    s.show_frame = false
+                    s.show_buildings = true
+                    s.max_height_mm = 14.0
+                    s.tile_grid = 2u64
+                    s.status_is_err = false
+                    s.status_msg = "2x2 Art: 4 seamless 200 mm Bambu X1C plates (400 mm mural)."
+                }
+                _ => {
+                    s.product_idx = 3u64
+                    s.tile_grid = 1u64
+                    s.outer_mode_idx = 2u64
+                    if s.active_mask is .Some(m) {
+                        let upd = m.clone()
+                        upd.outer_mode = .Cutout
+                        s.active_mask = .Some(move upd)
+                        s.status_msg = "Standalone cutout silhouette (no outer base board)."
+                    } else if s.region_idx == 0u64 {
+                        s.region_idx = 6u64
+                        if s.boundary_query.trim().len() > 0u64 {
+                            s.pending_io = .FetchBoundary
+                            s.status_msg = "Loading cutout shape for '${s.boundary_query}'..."
+                        } else {
+                            s.map_tool_idx = 2u64
+                            s.status_msg = "Click points on the map to draw your cutout shape."
+                        }
+                    } else {
+                        s.status_msg = "Standalone ${region_shape_from_idx(s.region_idx).label()} cutout (no outer base)."
+                    }
+                    s.status_is_err = false
+                }
+            }
+            s.map_dirty = true
+        }
+        .SetRegionShape(idx) => {
+            s.region_idx = idx
+            s.draft_mask_pts.clear()
+            if idx == 0u64 {
+                s.active_mask = .None
+                s.status_is_err = false
+                s.status_msg = "Region fills the entire base board."
+            } else if idx <= 5u64 {
+                s.active_mask = .None
+                if s.base_idx == 3u64 {
+                    s.shape_idx = idx - 1u64
+                }
+                s.status_is_err = false
+                s.status_msg = "Region shape: ${region_shape_from_idx(idx).label()} mounted on base."
+            } else if idx == 6u64 {
+                s.outer_mode_idx = if s.base_idx == 3u64 { 2u64 } else { 3u64 }
+                if s.active_mask is .Some(m) {
+                    let upd = m.clone()
+                    let om = outer_mode_from_idx(s.outer_mode_idx)
+                    upd.outer_mode = om
+                    s.active_mask = .Some(move upd)
+                    s.status_msg = "City boundary mounted (${om.label()})."
+                } else {
+                    s.pending_io = .FetchBoundary
+                    s.status_msg = "Fetching city boundary for '${s.boundary_query}'..."
+                }
+                s.status_is_err = false
+            } else {
+                s.active_mask = .None
+                s.outer_mode_idx = if s.base_idx == 3u64 { 2u64 } else { 3u64 }
+                s.map_tool_idx = 2u64
+                s.status_is_err = false
+                s.status_msg = "Click points on the map to draw your region shape."
+            }
+            s.map_dirty = true
+        }
         .ApplyProductStyle(idx) => {
             s.product_idx = idx
             match idx {
                 0u64 => {
+                    s.base_idx = 0u64
                     s.shape_idx = 1u64
                     s.size_mm = 180.0
                     s.show_frame = true
@@ -739,6 +896,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.status_msg = "Wall Plaque: beveled gallery frame + title & coords."
                 }
                 1u64 => {
+                    s.base_idx = 1u64
                     s.shape_idx = 2u64
                     s.size_mm = 98.0
                     s.show_frame = true
@@ -746,10 +904,19 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.max_height_mm = 4.6
                     s.use_terrain = false
                     s.tile_grid = 1u64
+                    if s.outer_mode_idx == 2u64 {
+                        s.outer_mode_idx = 3u64
+                        if s.active_mask is .Some(m) {
+                            let upd = m.clone()
+                            upd.outer_mode = .Mounted
+                            s.active_mask = .Some(move upd)
+                        }
+                    }
                     s.status_is_err = false
                     s.status_msg = "Coaster: 98 mm circular road/water relief (flat-topped)."
                 }
                 2u64 => {
+                    s.base_idx = 0u64
                     s.shape_idx = 1u64
                     s.size_mm = 180.0
                     s.show_frame = true
@@ -762,6 +929,8 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.status_msg = "Topo Hills: real DEM elevation terraces with semantic AMS colors."
                 }
                 3u64 => {
+                    s.base_idx = 3u64
+                    s.region_idx = 6u64
                     if s.outer_mode_idx != 2u64 && s.outer_mode_idx != 3u64 {
                         s.outer_mode_idx = 2u64
                     }
@@ -785,7 +954,9 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                     s.status_is_err = false
                 }
                 _ => {
+                    s.base_idx = 2u64
                     s.shape_idx = 0u64
+                    s.region_idx = 0u64
                     s.size_mm = 200.0
                     s.show_frame = false
                     s.show_buildings = true
@@ -976,6 +1147,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.active_mask = .None
             s.draft_mask_pts.clear()
             s.mask_exclude = false
+            s.region_idx = 0u64
             s.map_dirty = true
             s.status_is_err = false
             s.status_msg = "Mask cleared."
@@ -995,6 +1167,7 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         }
         .SetCutoutMount(i) => {
             s.outer_mode_idx = if i == 1u64 { 3u64 } else { 2u64 }
+            s.base_idx = if i == 1u64 { 0u64 } else { 3u64 }
             if s.active_mask is .Some(m) {
                 let upd = m.clone()
                 upd.outer_mode = outer_mode_from_idx(s.outer_mode_idx)
@@ -1073,8 +1246,26 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
         .SetDetail(i) => { s.detail_idx = i }
         .SetSimplify(i) => { s.simplify_idx = i }
         .ToggleBuildings => { s.show_buildings = !s.show_buildings }
-        .ToggleRoads => { s.show_roads = !s.show_roads }
-        .ToggleMinorRoads => { s.show_minor_roads = !s.show_minor_roads }
+        .ToggleRoads => {
+            s.show_roads = !s.show_roads
+            s.road_highways = s.show_roads
+            s.road_arterials = s.show_roads
+            s.road_local = s.show_roads
+        }
+        .ToggleMinorRoads => {
+            s.show_minor_roads = !s.show_minor_roads
+            s.road_local = s.show_minor_roads
+        }
+        .ToggleRoadHighways => { s.road_highways = !s.road_highways }
+        .ToggleRoadArterials => { s.road_arterials = !s.road_arterials }
+        .ToggleRoadLocal => {
+            s.road_local = !s.road_local
+            s.show_minor_roads = s.road_local || s.road_paths
+        }
+        .ToggleRoadPaths => {
+            s.road_paths = !s.road_paths
+            s.show_minor_roads = s.road_local || s.road_paths
+        }
         .ToggleParks => { s.show_parks = !s.show_parks }
         .ToggleWater => { s.show_water = !s.show_water }
         .ToggleTerrain => { s.use_terrain = !s.use_terrain }
@@ -1372,95 +1563,84 @@ priv fn compact_card(
 
 priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
     let t = ui.Theme.dark()
-    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(t.text) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
 
-    let simple_idx: u64 = match s.product_idx {
-        1u64 => 1u64
-        3u64 => 2u64
-        4u64 => 3u64
-        _ => 0u64
-    }
-    compact_card(mut v, "what_card", "1. What are you making?", if s.tile_grid == 2u64 { "400mm mural" } else { "Zero setup" }, true, |mut v| {
-        let styles: [str; 4] = ["Plaque", "Coaster", "Cutout", "2x2 Art"]
-        ui.kit.segments(mut v, "pstyle_s", styles, simple_idx, 330.0, .Dark, |i| {
-            let mapped = match i {
-                1u64 => 1u64
-                2u64 => 3u64
-                3u64 => 4u64
-                _ => 0u64
-            }
-            .ApplyProductStyle(mapped)
-        })
-        let desc = match s.product_idx {
-            1u64 => "98 mm road & water coaster, flat-topped and spill-ready."
-            3u64 => if s.outer_mode_idx == 3u64 {
-                "Raised region cutout mounted on your chosen board shape."
-            } else {
-                "Free-form city/custom silhouette with a raised border rim."
-            }
-            4u64 => "Splits your region into 4 seamless 200 mm Bambu X1C wall plates."
-            _ => "Beveled gallery plaque with embossed title, coords, and crisp detail."
-        }
-        v.text("pdesc", desc, sub_st)
-
-        if s.product_idx == 3u64 {
-            let mount_idx: u64 = if s.outer_mode_idx == 3u64 { 1u64 } else { 0u64 }
-            let mounts: [str; 2] = ["Free Shape", "On Board"]
-            ui.kit.segments(mut v, "cmount", mounts, mount_idx, 330.0, .Dark, |i| .SetCutoutMount(i))
-            if s.active_mask is .Some(m) {
-                v.row("cmask_ok", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    ui.kit.badge(mut v, "mbd", "SHAPE", .Ok, .Dark)
-                    v.text("mnm", core.truncate_utf8(m.name, 22u64), lbl_st)
-                    v.space()
-                    ui.kit.button(mut v, "mred", "Redraw", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StartDrawCutout)
-                    ui.kit.button(mut v, "mclr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
-                })
-            } else if s.draft_mask_pts.len() >= 3u64 {
-                v.row("cmask_fin", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    ui.kit.button(mut v, "mfin", "Finish Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FinishDraftMask)
-                    ui.kit.button(mut v, "mclr2", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
-                })
-            } else {
-                v.row("cmask_act", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    ui.kit.button(mut v, "mget", "Get City Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FetchCurrentBoundary)
-                    ui.kit.button(mut v, "mdrw", "Draw Shape", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .StartDrawCutout)
-                })
-            }
-        }
-    })
-
-    let show_board_shape = s.product_idx == 0u64 || s.product_idx == 1u64 || (s.product_idx == 3u64 && s.outer_mode_idx == 3u64)
-    compact_card(mut v, "style_s_card", "2. Board, Size & Colors", "", false, |mut v| {
-        if show_board_shape {
-            v.text("shl", "Board Shape", lbl_st)
+    compact_card(mut v, "base_card", "1. Base Board", if s.tile_grid == 2u64 { "400mm mural" } else { "" }, true, |mut v| {
+        let bases: [str; 4] = ["Plaque", "Coaster", "2x2 Art", "None"]
+        ui.kit.segments(mut v, "btype_s", bases, s.base_idx, 330.0, .Dark, |i| .SetBaseType(i))
+        if s.base_idx == 0u64 || s.base_idx == 1u64 {
+            v.text("shl", "Base Shape", lbl_st)
             let shapes: [str; 5] = ["Rect", "Round", "Circle", "Hex", "Oct"]
             ui.kit.segments(mut v, "shape_s", shapes, s.shape_idx, 330.0, .Dark, |i| .SetShape(i))
         }
-        if s.product_idx == 0u64 || s.product_idx == 3u64 {
-            v.text("szl", "Print Size (Bambu X1C 256 mm bed)", lbl_st)
+        if s.base_idx == 0u64 || s.base_idx == 3u64 {
             v.row("sz_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                ui.kit.button(mut v, "s120", "120mm Desk", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 120.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(120.0))
-                ui.kit.button(mut v, "s180", "180mm Wall", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 180.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(180.0))
-                ui.kit.button(mut v, "s220", "220mm XL", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 220.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(220.0))
+                ui.kit.button(mut v, "s120", "120mm", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 120.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(120.0))
+                ui.kit.button(mut v, "s180", "180mm", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 180.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(180.0))
+                ui.kit.button(mut v, "s220", "220mm", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 220.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(220.0))
             })
         }
-        v.text("thl", "Color Palette", lbl_st)
+    })
+
+    if s.base_idx != 2u64 {
+        let r_meta = if s.base_idx == 3u64 { "Free cutout" } else { "Mounted on base" }
+        compact_card(mut v, "reg_card", "2. Region Shape", r_meta, false, |mut v| {
+            let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
+            let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
+            ui.kit.segments(mut v, "reg_r1", r1, r1_idx, 330.0, .Dark, |i| .SetRegionShape(i))
+            let r2: [str; 4] = ["Hex", "Oct", "City", "Draw"]
+            let r2_idx = if s.region_idx >= 4u64 && s.region_idx <= 7u64 { s.region_idx - 4u64 } else { 99u64 }
+            ui.kit.segments(mut v, "reg_r2", r2, r2_idx, 330.0, .Dark, |i| .SetRegionShape(i + 4u64))
+
+            if s.region_idx == 6u64 || s.region_idx == 7u64 || (s.active_mask is .Some(_)) {
+                if s.active_mask is .Some(m) {
+                    v.row("cmask_ok", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        ui.kit.badge(mut v, "mbd", "SHAPE", .Ok, .Dark)
+                        v.text("mnm", core.truncate_utf8(m.name, 20u64), lbl_st)
+                        v.space()
+                        ui.kit.button(mut v, "mred", "Redraw", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StartDrawCutout)
+                        ui.kit.button(mut v, "mclr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                    })
+                } else if s.draft_mask_pts.len() >= 3u64 {
+                    v.row("cmask_fin", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        ui.kit.button(mut v, "mfin", "Finish Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FinishDraftMask)
+                        ui.kit.button(mut v, "mclr2", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                    })
+                } else {
+                    v.row("cmask_act", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        ui.kit.button(mut v, "mget", "Get City Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FetchCurrentBoundary)
+                        ui.kit.button(mut v, "mdrw", "Draw Shape", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .StartDrawCutout)
+                    })
+                }
+            }
+        })
+    }
+
+    let can_label = s.base_idx == 0u64 && (s.shape_idx == 0u64 || s.shape_idx == 1u64)
+    compact_card(mut v, "style_s_card", "3. Roads, Colors & Label", "Auto ON", false, |mut v| {
+        v.row("rd_s", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            v.text("rl", "Roads", lbl_st)
+            v.space()
+            ui.kit.button(mut v, "rh", "Hwy", ui.kit.ButtonStyle { kind: if s.road_highways { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadHighways)
+            ui.kit.button(mut v, "ra", "Main", ui.kit.ButtonStyle { kind: if s.road_arterials { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadArterials)
+            ui.kit.button(mut v, "rloc", "Streets", ui.kit.ButtonStyle { kind: if s.road_local { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadLocal)
+            ui.kit.button(mut v, "rpth", "Paths", ui.kit.ButtonStyle { kind: if s.road_paths { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadPaths)
+        })
         let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
         ui.kit.segments(mut v, "theme_s", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
-        studio_text_field(mut v, "title_s", "Title on Plaque", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
-        studio_text_field(mut v, "sub_s", "Subtitle (blank = GPS coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
-
-        if s.product_idx != 3u64 && ((s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64) {
-            v.row("ms_row", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                let outer_lbls: [str; 4] = ["Base", "Flat", "Cutout", "Board"]
-                ui.kit.segments(mut v, "outer_ms", outer_lbls, s.outer_mode_idx, 224.0, .Dark, |i| .SetOuterMode(i))
-                if s.draft_mask_pts.len() >= 3u64 {
-                    ui.kit.button(mut v, "m_fins", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FinishDraftMask)
-                }
+        if can_label {
+            v.row("lbl_hdr", ui.Box { h: .Hug, align: .Center }, |mut v| {
+                v.text("tl", "Nameplate", lbl_st)
                 v.space()
-                ui.kit.button(mut v, "m_clrs", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                ui.kit.switch(mut v, "sub_on", "Subtitle", s.show_coords, .ToggleCoords, .Dark)
             })
+            studio_text_field(mut v, "title_s", "Title on Plaque", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
+            if s.show_coords {
+                studio_text_field(mut v, "sub_s", "Subtitle (blank = GPS coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
+            }
+        } else {
+            v.text("nolbl", "Switch Base to Rect/Round Plaque to emboss a title.", sub_st)
         }
         if s.marker_pin is .Some(pin) {
             v.row("pin_s_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
@@ -1471,15 +1651,6 @@ priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
             })
         }
     })
-
-    ui.kit.callout(
-        mut v,
-        "auto_info",
-        .Info,
-        "Auto Mode is ON",
-        "Automatically detects hills vs flat cities, tunes detail for 0.4 mm nozzles, and builds a ready-to-slice Bambu X1C .3MF. Switch to Advanced anytime.",
-        .Dark,
-    )
 }
 
 priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
@@ -1496,9 +1667,17 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
     let diam_m = s.radius_m.to_f64() * 2.0
     let scale_n = std.f64.round((diam_m * 1000.0) / std.f64.max(10.0, s.size_mm.to_f64())).to_u64()
 
-    compact_card(mut v, "style_card", "Product Style", if s.tile_grid == 2u64 { "400mm mural" } else { "One-click" }, true, |mut v| {
-        let styles: [str; 5] = ["Plaque", "Coaster", "Hills", "Cutout", "2x2"]
-        ui.kit.segments(mut v, "pstyle", styles, s.product_idx, 330.0, .Dark, |i| .ApplyProductStyle(i))
+    compact_card(mut v, "style_card", "Base & Region", if s.tile_grid == 2u64 { "400mm mural" } else { "Board + Inset" }, true, |mut v| {
+        let bases: [str; 4] = ["Plaque", "Coaster", "2x2 Art", "None"]
+        ui.kit.segments(mut v, "btype", bases, s.base_idx, 330.0, .Dark, |i| .SetBaseType(i))
+        if s.base_idx != 2u64 {
+            let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
+            let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
+            ui.kit.segments(mut v, "areg1", r1, r1_idx, 330.0, .Dark, |i| .SetRegionShape(i))
+            let r2: [str; 4] = ["Hex", "Oct", "City", "Draw"]
+            let r2_idx = if s.region_idx >= 4u64 && s.region_idx <= 7u64 { s.region_idx - 4u64 } else { 99u64 }
+            ui.kit.segments(mut v, "areg2", r2, r2_idx, 330.0, .Dark, |i| .SetRegionShape(i + 4u64))
+        }
     })
 
     compact_card(mut v, "area_card", "Area & Footprint", "1:$scale_n", false, |mut v| {
@@ -1601,25 +1780,35 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         let simps: [str; 4] = ["Auto", "Off", "Light", "Strong"]
         ui.kit.segments(mut v, "simp", simps, s.simplify_idx, 330.0, .Dark, |i| .SetSimplify(i))
 
-        v.row("layers_t", ui.Box { h: .Hug, gap: 3.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "lb", "Bldg", ui.kit.ButtonStyle { kind: if s.show_buildings { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleBuildings)
-            ui.kit.button(mut v, "lr", "Roads", ui.kit.ButtonStyle { kind: if s.show_roads { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoads)
-            ui.kit.button(mut v, "lm", "Minor", ui.kit.ButtonStyle { kind: if s.show_minor_roads { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleMinorRoads)
-            ui.kit.button(mut v, "lp", "Parks", ui.kit.ButtonStyle { kind: if s.show_parks { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleParks)
-            ui.kit.button(mut v, "lw", "Water", ui.kit.ButtonStyle { kind: if s.show_water { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleWater)
+        v.row("roads_t", ui.Box { h: .Hug, gap: 3.0, align: .Center }, |mut v| {
+            v.text("rl", "Roads", lbl_st)
+            v.space()
+            ui.kit.button(mut v, "lrh", "Hwy", ui.kit.ButtonStyle { kind: if s.road_highways { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadHighways)
+            ui.kit.button(mut v, "lra", "Main", ui.kit.ButtonStyle { kind: if s.road_arterials { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadArterials)
+            ui.kit.button(mut v, "lrl", "Streets", ui.kit.ButtonStyle { kind: if s.road_local { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadLocal)
+            ui.kit.button(mut v, "lrp", "Paths", ui.kit.ButtonStyle { kind: if s.road_paths { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadPaths)
         })
 
-        v.row("x1c_t", ui.Box { h: .Hug, gap: 3.0, align: .Center }, |mut v| {
+        v.row("layers_t", ui.Box { h: .Hug, gap: 3.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "lb", "Bldg", ui.kit.ButtonStyle { kind: if s.show_buildings { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleBuildings)
+            ui.kit.button(mut v, "lp", "Parks", ui.kit.ButtonStyle { kind: if s.show_parks { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleParks)
+            ui.kit.button(mut v, "lw", "Water", ui.kit.ButtonStyle { kind: if s.show_water { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleWater)
             ui.kit.button(mut v, "tr", if s.use_terrain { "Hills: ON" } else { "Hills" }, ui.kit.ButtonStyle { kind: if s.use_terrain { .Primary } else { .Ghost }, size: .Sm }, .Dark, .ToggleTerrain)
             ui.kit.button(mut v, "am", if s.ams_4color { "4-AMS" } else { "5-Band" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ToggleAms4Color)
-            ui.kit.button(mut v, "co", if s.show_coords { "Coords" } else { "No Coords" }, ui.kit.ButtonStyle { kind: if s.show_coords { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleCoords)
         })
 
         let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
         ui.kit.segments(mut v, "theme", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
 
+        v.row("adv_lbl_h", ui.Box { h: .Hug, align: .Center }, |mut v| {
+            v.text("tl", "Nameplate (Rect/Round)", lbl_st)
+            v.space()
+            ui.kit.switch(mut v, "co_sw", "Subtitle", s.show_coords, .ToggleCoords, .Dark)
+        })
         studio_text_field(mut v, "title", "Embossed Title (Rect/Round)", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
-        studio_text_field(mut v, "subtitle", "Subtitle (blank = auto coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
+        if s.show_coords {
+            studio_text_field(mut v, "subtitle", "Subtitle (blank = auto coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
+        }
     })
 }
 
@@ -1635,19 +1824,19 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
     let t = ui.Theme.dark()
     let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, border: .Some(t.border) })
     v.col("v3_area", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-        v.row("cam_bar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: bar_st }, |mut v| {
-            ui.kit.button(mut v, "back", "<- Map", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetTab(0u64))
+        v.row("cam_bar", ui.Box { h: .Hug, gap: 4.0, align: .Center, style: bar_st }, |mut v| {
+            ui.kit.button(mut v, "back", "<-", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetTab(0u64))
             ui.kit.button(mut v, "iso", "Iso", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(0u64))
             ui.kit.button(mut v, "top", "Top", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(1u64))
             ui.kit.button(mut v, "front", "Front", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(2u64))
-            ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CamPreset(3u64))
+            ui.kit.button(mut v, "reset", "Fit", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CamPreset(3u64))
             let v3_tools: [str; 2] = ["Orbit", "Pan"]
-            ui.kit.segments(mut v, "v3_tool", v3_tools, s.v3_tool_idx, 114.0, .Dark, |i| .SetV3Tool(i))
-            let lights: [str; 3] = ["Studio", "Golden", "Noir"]
-            ui.kit.segments(mut v, "light", lights, s.light_idx, 168.0, .Dark, |i| .SetLightPreset(i))
+            ui.kit.segments(mut v, "v3_tool", v3_tools, s.v3_tool_idx, 100.0, .Dark, |i| .SetV3Tool(i))
+            let lights: [str; 3] = ["Studio", "Gold", "Noir"]
+            ui.kit.segments(mut v, "light", lights, s.light_idx, 144.0, .Dark, |i| .SetLightPreset(i))
             v.space()
-            let modes: [str; 4] = ["Filament", "Clay", "Height", "Issues"]
-            ui.kit.segments(mut v, "mode", modes, s.shading_idx, 260.0, .Dark, |i| .SetShadingMode(i))
+            let modes: [str; 4] = ["Color", "Clay", "Elev", "DFM"]
+            ui.kit.segments(mut v, "mode", modes, s.shading_idx, 208.0, .Dark, |i| .SetShadingMode(i))
         })
 
         let frame_st = v.style(ui.Style {
@@ -2162,10 +2351,11 @@ priv fn run_tile_worker(
             } catch {
                 _ => continue
             }
-            let _ = tx.try_send(TileRes {
+            let _ = tx.try_send(.Loaded {
                 tile: render.CachedMapTile { z: c.0, x: c.1, y: c.2, w: tile_res.w, h: tile_res.h, rgba: move tile_res.rgba }
             })
         }
+        let _ = tx.try_send(.BatchDone)
     }
 }
 
@@ -2413,6 +2603,7 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
                                                 exclude: false
                                                 outer_mode: outer_mode_from_idx(state.outer_mode_idx)
                                             })
+                                            state.region_idx = 6u64
                                             state.mask_exclude = false
                                             state.fit_zoom_to_radius()
                                             state.map_dirty = true
@@ -2468,14 +2659,22 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
             let got_tile = false
             while true {
                 match tile_res_ch.try_recv() {
-                    .Ok(tr) => {
-                        if !has_ram_tile(state.ram_tiles.view_of(), tr.tile.z, tr.tile.x, tr.tile.y) {
-                            if state.ram_tiles.len() >= MAX_RAM_TILES {
-                                let kept = state.ram_tiles.slice(1u64, state.ram_tiles.len())
-                                state.ram_tiles = move kept
+                    .Ok(msg) => {
+                        match move msg {
+                            .Loaded { tile } => {
+                                if !has_ram_tile(state.ram_tiles.view_of(), tile.z, tile.x, tile.y) {
+                                    if state.ram_tiles.len() >= MAX_RAM_TILES {
+                                        let kept = state.ram_tiles.slice(1u64, state.ram_tiles.len())
+                                        state.ram_tiles = move kept
+                                    }
+                                    state.ram_tiles.push(move tile)
+                                    got_tile = true
+                                }
                             }
-                            state.ram_tiles.push(move tr.tile)
-                            got_tile = true
+                            .BatchDone => {
+                                state.tiles_loading = false
+                                need_repaint = true
+                            }
                         }
                     }
                     .Err(_) => break
@@ -2483,7 +2682,6 @@ pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.F
             }
             if got_tile {
                 state.map_dirty = true
-                state.tiles_loading = false
                 need_repaint = true
             }
 

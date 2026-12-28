@@ -30,6 +30,71 @@ pub struct GeoBBox {
     pub east: f64
 }
 
+/// Granular OpenStreetMap road hierarchy tier for selective printing.
+@derive(Copy, Eq, Show)
+pub enum RoadClass {
+    Highway
+    Arterial
+    Local
+    Path
+}
+
+pub fn RoadClass.label(c: RoadClass) -> str {
+    match c {
+        .Highway => "Hwy"
+        .Arterial => "Main"
+        .Local => "Streets"
+        .Path => "Paths"
+    }
+}
+
+/// Shape of the raised map region mounted on top of the base board.
+/// `Fill` covers the full inner board; geometric shapes sit inset on the chosen base;
+/// `Boundary` uses an arbitrary city polygon or hand-drawn mask.
+@derive(Copy, Eq, Show)
+pub enum RegionShape {
+    Fill
+    Rect
+    Rounded
+    Circle
+    Hexagon
+    Octagon
+    Boundary
+}
+
+pub fn RegionShape.label(s: RegionShape) -> str {
+    match s {
+        .Fill => "Fill"
+        .Rect => "Rect"
+        .Rounded => "Round"
+        .Circle => "Circle"
+        .Hexagon => "Hex"
+        .Octagon => "Oct"
+        .Boundary => "City"
+    }
+}
+
+pub fn RegionShape.from_name(name: str) -> Option<RegionShape> {
+    let low = name.trim()
+    if low == "fill" || low == "Fill" || low == "full" {
+        .Some(.Fill)
+    } else if low == "rect" || low == "square" || low == "Rect" {
+        .Some(.Rect)
+    } else if low == "rounded" || low == "round" || low == "Round" || low == "Rounded" {
+        .Some(.Rounded)
+    } else if low == "circle" || low == "Circle" {
+        .Some(.Circle)
+    } else if low == "hex" || low == "hexagon" || low == "Hex" || low == "Hexagon" {
+        .Some(.Hexagon)
+    } else if low == "oct" || low == "octagon" || low == "Oct" || low == "Octagon" {
+        .Some(.Octagon)
+    } else if low == "city" || low == "boundary" || low == "Boundary" {
+        .Some(.Boundary)
+    } else {
+        .None
+    }
+}
+
 /// Plaque silhouette shape.
 @derive(Copy, Eq, Show)
 pub enum PlaqueShape {
@@ -385,6 +450,7 @@ pub struct BuildConfig {
     pub size_mm: f64 = 120.0
     pub cell_mm: f64 = 0.35
     pub shape: PlaqueShape = .Rounded
+    pub region_shape: RegionShape = .Fill
     pub frame_width_mm: f64 = 3.2
     pub frame_extra_mm: f64 = 0.8
     pub show_frame: bool = true
@@ -396,6 +462,10 @@ pub struct BuildConfig {
     pub show_buildings: bool = true
     pub show_roads: bool = true
     pub show_minor_roads: bool = true
+    pub road_highways: bool = true
+    pub road_arterials: bool = true
+    pub road_local: bool = true
+    pub road_paths: bool = false
     pub show_parks: bool = true
     pub show_water: bool = true
     pub ams_4color: bool = true
@@ -627,6 +697,8 @@ pub fn auto_tune_config(cfg: BuildConfig, osm: OsmMap) -> (BuildConfig, str) {
 
     if cfg.radius_m > 2500.0 {
         tuned.show_minor_roads = false
+        tuned.road_local = false
+        tuned.road_paths = false
         note_parts.push("major roads")
     }
 

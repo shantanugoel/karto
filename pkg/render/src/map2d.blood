@@ -130,6 +130,69 @@ priv fn draw_filled_disc(mut fb: Framebuffer, cx: f32, cy: f32, rad: f32, r: u8,
     }
 }
 
+priv fn draw_shape_outline(mut fb: Framebuffer, fcx: f32, fcy: f32, half_px: f32, shape: core.PlaqueShape, r: u8, g: u8, b: u8, alpha: f32) {
+    let lx = std.f32.round(fcx - half_px).to_i64()
+    let rx = std.f32.round(fcx + half_px).to_i64()
+    let ty_b = std.f32.round(fcy - half_px).to_i64()
+    let by_b = std.f32.round(fcy + half_px).to_i64()
+    match shape {
+        .Rect => fb.draw_rect_outline(lx, ty_b, rx, by_b, r, g, b, alpha)
+        .Circle => fb.draw_circle_outline(fcx, fcy, half_px, r, g, b, alpha)
+        .Hexagon => {
+            let ap = half_px * 0.8660254
+            let hx = half_px * 0.5
+            let pts: [(i64, i64); 6] = [
+                (std.f32.round(fcx - hx).to_i64(), std.f32.round(fcy - ap).to_i64()),
+                (std.f32.round(fcx + hx).to_i64(), std.f32.round(fcy - ap).to_i64()),
+                (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy).to_i64()),
+                (std.f32.round(fcx + hx).to_i64(), std.f32.round(fcy + ap).to_i64()),
+                (std.f32.round(fcx - hx).to_i64(), std.f32.round(fcy + ap).to_i64()),
+                (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy).to_i64()),
+            ]
+            fb.draw_poly_outline(pts, r, g, b, alpha)
+        }
+        .Octagon => {
+            let cut = half_px * 0.4142136
+            let pts: [(i64, i64); 8] = [
+                (std.f32.round(fcx - cut).to_i64(), std.f32.round(fcy - half_px).to_i64()),
+                (std.f32.round(fcx + cut).to_i64(), std.f32.round(fcy - half_px).to_i64()),
+                (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy - cut).to_i64()),
+                (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy + cut).to_i64()),
+                (std.f32.round(fcx + cut).to_i64(), std.f32.round(fcy + half_px).to_i64()),
+                (std.f32.round(fcx - cut).to_i64(), std.f32.round(fcy + half_px).to_i64()),
+                (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy + cut).to_i64()),
+                (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy - cut).to_i64()),
+            ]
+            fb.draw_poly_outline(pts, r, g, b, alpha)
+        }
+        .Rounded => {
+            let cr = half_px * 0.16
+            let cri = std.f32.round(cr).to_i64()
+            fb.draw_thick_line_2d(lx + cri, ty_b, rx - cri, ty_b, r, g, b, alpha)
+            fb.draw_thick_line_2d(lx + cri, by_b, rx - cri, by_b, r, g, b, alpha)
+            fb.draw_thick_line_2d(lx, ty_b + cri, lx, by_b - cri, r, g, b, alpha)
+            fb.draw_thick_line_2d(rx, ty_b + cri, rx, by_b - cri, r, g, b, alpha)
+            let corners: [(f32, f32, f32); 4] = [
+                (fcx + half_px - cr, fcy - half_px + cr, -std.f32.HALF_PI),
+                (fcx + half_px - cr, fcy + half_px - cr, 0.0),
+                (fcx - half_px + cr, fcy + half_px - cr, std.f32.HALF_PI),
+                (fcx - half_px + cr, fcy - half_px + cr, std.f32.PI),
+            ]
+            for c in corners {
+                for s in 0..10 {
+                    let a0 = c.2 + (s.to_f32() / 10.0) * std.f32.HALF_PI
+                    let a1 = c.2 + ((s + 1).to_f32() / 10.0) * std.f32.HALF_PI
+                    let px0 = std.f32.round(c.0 + std.f32.cos(a0) * cr).to_i64()
+                    let py0 = std.f32.round(c.1 + std.f32.sin(a0) * cr).to_i64()
+                    let px1 = std.f32.round(c.0 + std.f32.cos(a1) * cr).to_i64()
+                    let py1 = std.f32.round(c.1 + std.f32.sin(a1) * cr).to_i64()
+                    fb.draw_thick_line_2d(px0, py0, px1, py1, r, g, b, alpha)
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_compass(mut fb: Framebuffer, bearing_deg: f64) {
     if fb.width < 80u64 || fb.height < 80u64 { return }
     let cx = fb.width.to_f32() - 36.0
@@ -206,11 +269,12 @@ priv fn sample_tile_bilinear(tile: view CachedMapTile, u: f64, v: f64) -> (u8, u
     (std.f32.clamp(r, 0.0, 255.0).to_u8(), std.f32.clamp(g, 0.0, 255.0).to_u8(), std.f32.clamp(b, 0.0, 255.0).to_u8())
 }
 
-/// Optional vector overlay drawn on the 2D map selector (region boundaries, mask, pin, and grid).
+/// Optional vector overlay drawn on the 2D map selector (base/region shape, boundaries, mask, pin, and grid).
 pub struct MapOverlay {
     pub mask_rings: Vec<Vec<core.GeoCoord>> = []
     pub draft_pts: Vec<core.GeoCoord> = []
     pub marker_pin: Option<core.GeoCoord> = .None
+    pub region_shape: core.RegionShape = .Fill
     pub tile_grid: u64 = 1u64
     pub exclude: bool = false
     pub cutout: bool = false
@@ -475,69 +539,24 @@ pub fn render_map_viewport_f(
         }
     }
 
-    // Bright accent border matching the exact plaque shape (skip when zoomed far inside a locked area).
+    // Bright accent border matching the exact base shape (skip when zoomed far inside a locked area).
     let max_dim = std.num.max<u64>(width, height).to_f32()
     if !overlay.cutout && half_px <= max_dim * 2.5 {
-        let lx = std.f32.round(fcx - half_px).to_i64()
-        let rx = std.f32.round(fcx + half_px).to_i64()
-        let ty_b = std.f32.round(fcy - half_px).to_i64()
-        let by_b = std.f32.round(fcy + half_px).to_i64()
-        match shape {
-            .Rect => fb.draw_rect_outline(lx, ty_b, rx, by_b, 248u8, 128u8, 64u8, 0.95)
-            .Circle => fb.draw_circle_outline(fcx, fcy, half_px, 248u8, 128u8, 64u8, 0.95)
-            .Hexagon => {
-                let ap = half_px * 0.8660254
-                let hx = half_px * 0.5
-                let pts: [(i64, i64); 6] = [
-                    (std.f32.round(fcx - hx).to_i64(), std.f32.round(fcy - ap).to_i64()),
-                    (std.f32.round(fcx + hx).to_i64(), std.f32.round(fcy - ap).to_i64()),
-                    (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy).to_i64()),
-                    (std.f32.round(fcx + hx).to_i64(), std.f32.round(fcy + ap).to_i64()),
-                    (std.f32.round(fcx - hx).to_i64(), std.f32.round(fcy + ap).to_i64()),
-                    (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy).to_i64()),
-                ]
-                fb.draw_poly_outline(pts, 248u8, 128u8, 64u8, 0.95)
-            }
-            .Octagon => {
-                let cut = half_px * 0.4142136
-                let pts: [(i64, i64); 8] = [
-                    (std.f32.round(fcx - cut).to_i64(), std.f32.round(fcy - half_px).to_i64()),
-                    (std.f32.round(fcx + cut).to_i64(), std.f32.round(fcy - half_px).to_i64()),
-                    (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy - cut).to_i64()),
-                    (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy + cut).to_i64()),
-                    (std.f32.round(fcx + cut).to_i64(), std.f32.round(fcy + half_px).to_i64()),
-                    (std.f32.round(fcx - cut).to_i64(), std.f32.round(fcy + half_px).to_i64()),
-                    (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy + cut).to_i64()),
-                    (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy - cut).to_i64()),
-                ]
-                fb.draw_poly_outline(pts, 248u8, 128u8, 64u8, 0.95)
-            }
-            .Rounded => {
-                // Rounded-square outline using straight sides + 4 quarter arcs.
-                let cr = half_px * 0.16
-                let cri = std.f32.round(cr).to_i64()
-                fb.draw_thick_line_2d(lx + cri, ty_b, rx - cri, ty_b, 248u8, 128u8, 64u8, 0.95)
-                fb.draw_thick_line_2d(lx + cri, by_b, rx - cri, by_b, 248u8, 128u8, 64u8, 0.95)
-                fb.draw_thick_line_2d(lx, ty_b + cri, lx, by_b - cri, 248u8, 128u8, 64u8, 0.95)
-                fb.draw_thick_line_2d(rx, ty_b + cri, rx, by_b - cri, 248u8, 128u8, 64u8, 0.95)
-                let corners: [(f32, f32, f32); 4] = [
-                    (fcx + half_px - cr, fcy - half_px + cr, -std.f32.HALF_PI),
-                    (fcx + half_px - cr, fcy + half_px - cr, 0.0),
-                    (fcx - half_px + cr, fcy + half_px - cr, std.f32.HALF_PI),
-                    (fcx - half_px + cr, fcy - half_px + cr, std.f32.PI),
-                ]
-                for c in corners {
-                    for s in 0..10 {
-                        let a0 = c.2 + (s.to_f32() / 10.0) * std.f32.HALF_PI
-                        let a1 = c.2 + ((s + 1).to_f32() / 10.0) * std.f32.HALF_PI
-                        let px0 = std.f32.round(c.0 + std.f32.cos(a0) * cr).to_i64()
-                        let py0 = std.f32.round(c.1 + std.f32.sin(a0) * cr).to_i64()
-                        let px1 = std.f32.round(c.0 + std.f32.cos(a1) * cr).to_i64()
-                        let py1 = std.f32.round(c.1 + std.f32.sin(a1) * cr).to_i64()
-                        fb.draw_thick_line_2d(px0, py0, px1, py1, 248u8, 128u8, 64u8, 0.95)
-                    }
-                }
-            }
+        draw_shape_outline(mut fb, fcx, fcy, half_px, shape, 248u8, 128u8, 64u8, 0.95)
+    }
+
+    // Optional cyan inset outline when a geometric RegionShape sits on the base board.
+    if !overlay.cutout && half_px <= max_dim * 2.5 && overlay.mask_rings.len() == 0u64 {
+        let reg_shape_opt: Option<core.PlaqueShape> = match overlay.region_shape {
+            .Rect => .Some(.Rect)
+            .Rounded => .Some(.Rounded)
+            .Circle => .Some(.Circle)
+            .Hexagon => .Some(.Hexagon)
+            .Octagon => .Some(.Octagon)
+            _ => .None
+        }
+        if reg_shape_opt is .Some(rs) {
+            draw_shape_outline(mut fb, fcx, fcy, half_px * 0.82, rs, 56u8, 224u8, 255u8, 0.96)
         }
     }
 

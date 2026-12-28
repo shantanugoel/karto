@@ -700,3 +700,72 @@ test "auto mode tunes density, detects terrain relief, and falls back non-Latin 
     let tg_hill = TerrainGrid { zoom: 12u32, min_tx: tx, min_ty: ty, width_px: 256u64, height_px: 256u64, elev_m: move hill_elev }
     assert terrain_relief_span_m(tg_hill, center, 1200.0) > 45.0
 }
+
+priv fn count_road_cells(map: OsmMap, cfg: BuildConfig) -> u64 {
+    let rk = FeatureKind.RoadMajor.to_u8()
+    let mk = FeatureKind.RoadMinor.to_u8()
+    let (hf, _, _) = build_heightfield(map, cfg)
+    let n: u64 = 0u64
+    for k in hf.kinds {
+        if k == rk || k == mk { n = n + 1u64 }
+    }
+    n
+}
+
+test "granular road tiers, geometric inset regions, and subtitle disable stay manifold" {
+    let center = GeoCoord.new(35.6595, 139.7005)
+    let map = sample_demo_map(center)
+
+    // Count road cells across progressive tiers: off < highways < main < all (with paths).
+    let cfg_off = BuildConfig { center, size_mm: 84.0, cell_mm: 0.65, show_buildings: false, show_parks: false, show_water: false, road_highways: false, road_arterials: false, road_local: false, road_paths: false, ..BuildConfig {} }
+    let cfg_hwy = BuildConfig { road_highways: true, ..cfg_off.clone() }
+    let cfg_main = BuildConfig { road_arterials: true, ..cfg_hwy.clone() }
+    let cfg_all = BuildConfig { road_local: true, road_paths: true, ..cfg_main.clone() }
+
+    let c_off = count_road_cells(map, cfg_off)
+    let c_hwy = count_road_cells(map, cfg_hwy)
+    let c_main = count_road_cells(map, cfg_main)
+    let c_all = count_road_cells(map, cfg_all)
+    assert c_off == 0u64
+    assert c_hwy > c_off
+    assert c_main > c_hwy
+    assert c_all > c_main
+
+    // Geometric inset region shapes mounted on mismatched base boards remain 100% manifold.
+    let pairs: [(PlaqueShape, RegionShape); 3] = [
+        (.Rect, .Circle),
+        (.Rounded, .Hexagon),
+        (.Circle, .Rounded),
+    ]
+    for pair in pairs {
+        let rcfg = BuildConfig {
+            center
+            size_mm: 84.0
+            cell_mm: 0.65
+            shape: pair.0
+            region_shape: pair.1
+            title: "BASE"
+            subtitle: "SHOULD HIDE"
+            show_coords: false
+            ..BuildConfig {}
+        }
+        let (rhf, _, _) = build_heightfield(map, rcfg)
+        let _ = sanitize_heightfield(mut rhf, rcfg.profile)
+        let rep = verify_mesh(mesh_heightfield(rhf), rcfg.profile)
+        assert rep.passed
+        assert rep.watertight
+        assert rep.overhang_tris == 0u64
+    }
+
+    // show_coords = false suppresses even a non-empty custom subtitle.
+    let c_sub_on = BuildConfig { center, size_mm: 100.0, cell_mm: 0.65, shape: .Rect, title: "CITY", subtitle: "HIDDEN", show_coords: true, ..BuildConfig {} }
+    let c_sub_off = BuildConfig { show_coords: false, ..c_sub_on.clone() }
+    let (hf_on, _, _) = build_heightfield(map, c_sub_on)
+    let (hf_off, _, _) = build_heightfield(map, c_sub_off)
+    let lbl_k = FeatureKind.Label.to_u8()
+    let lbl_on: u64 = 0u64
+    let lbl_off: u64 = 0u64
+    for k in hf_on.kinds { if k == lbl_k { lbl_on = lbl_on + 1u64 } }
+    for k in hf_off.kinds { if k == lbl_k { lbl_off = lbl_off + 1u64 } }
+    assert lbl_on > lbl_off
+}

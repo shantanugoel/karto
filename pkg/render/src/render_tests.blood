@@ -229,4 +229,8 @@ test "map overlay renders landmark pin and 2x2 grid dividers cleanly" {
     let ov = MapOverlay { marker_pin: .Some(core.unproject_m(center, 120.0, 80.0)), tile_grid: 2u64, ..MapOverlay {} }
     let with_ov = render_map_viewport_f(240u64, 180u64, center, 15.0, 350.0, 0.0, .Rect, [], ov)
     assert base.rgba != with_ov.rgba
+
+    let reg_ov = MapOverlay { region_shape: .Circle, ..MapOverlay {} }
+    let with_reg = render_map_viewport_f(240u64, 180u64, center, 15.0, 350.0, 0.0, .Rect, [], reg_ov)
+    assert base.rgba != with_reg.rgba
 }
