@@ -36,6 +36,8 @@ pub enum PlaqueShape {
     Rect
     Rounded
     Circle
+    Hexagon
+    Octagon
 }
 
 pub fn PlaqueShape.label(s: PlaqueShape) -> str {
@@ -43,6 +45,8 @@ pub fn PlaqueShape.label(s: PlaqueShape) -> str {
         .Rect => "Rect"
         .Rounded => "Rounded"
         .Circle => "Circle"
+        .Hexagon => "Hex"
+        .Octagon => "Oct"
     }
 }
 
@@ -54,6 +58,10 @@ pub fn PlaqueShape.from_name(name: str) -> Option<PlaqueShape> {
         .Some(.Rounded)
     } else if low == "circle" || low == "circular" || low == "Circle" {
         .Some(.Circle)
+    } else if low == "hex" || low == "hexagon" || low == "Hex" || low == "Hexagon" {
+        .Some(.Hexagon)
+    } else if low == "oct" || low == "octagon" || low == "Oct" || low == "Octagon" {
+        .Some(.Octagon)
     } else {
         .None
     }
@@ -226,6 +234,7 @@ pub struct BuildConfig {
     pub shape: PlaqueShape = .Rounded
     pub frame_width_mm: f64 = 3.2
     pub frame_extra_mm: f64 = 0.8
+    pub show_frame: bool = true
     pub building_scale: f64 = 1.0
     pub max_height_mm: f64 = 14.0
     pub title: str = ""
@@ -274,6 +283,22 @@ pub struct LayerSwapPlan {
     pub layer_height_mm: f64
     pub total_layers: u16
     pub bands: Vec<SwapBand>
+}
+
+/// Recolors every band in `plan` to match `theme` without rebuilding 3D geometry.
+pub fn LayerSwapPlan.recolor(mut plan: LayerSwapPlan, theme: ColorTheme) {
+    let (c_water, c_land, c_park, c_road, c_bldg, c_frame) = theme.band_colors()
+    for i in 0u64..plan.bands.len() {
+        let rgb = match i {
+            0u64 => c_water
+            1u64 => c_land
+            2u64 => c_park
+            3u64 => c_road
+            4u64 => c_frame
+            _ => c_bldg
+        }
+        plan.bands[i].rgb = rgb
+    }
 }
 
 /// Looks up the filament RGB color active at world elevation `z_mm`.

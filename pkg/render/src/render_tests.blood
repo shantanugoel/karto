@@ -99,9 +99,11 @@ test "2D map viewport renders footprint overlay without tiles" {
     let center = core.GeoCoord.new(35.6595, 139.7005)
     let coords = visible_tile_coords(320u64, 240u64, center, 15u32)
     assert coords.len() >= 2u64
-    let shapes: [core.PlaqueShape; 3] = [.Rect, .Rounded, .Circle]
+    let shapes: [core.PlaqueShape; 5] = [.Rect, .Rounded, .Circle, .Hexagon, .Octagon]
     for sh in shapes {
         let fb = render_map_viewport(240u64, 180u64, center, 15u32, 350.0, sh, [])
         assert count_non_bg(fb, 24u8, 30u8, 40u8) > 100u64
     }
+    assert crop_exceeds_view(240u64, 180u64, center.lat, 15u32, 2000.0)
+    assert !crop_exceeds_view(240u64, 180u64, center.lat, 15u32, 150.0)
 }

@@ -53,7 +53,7 @@ pub fn mm_to_layers(mm: f64, layer_height_mm: f64) -> u16 {
 /// Computes an effective cell size so the grid stays crisp and fast to mesh.
 pub fn effective_cell_mm(size_mm: f64, requested_cell_mm: f64) -> f64 {
     let req = if std.f64.is_finite(requested_cell_mm) && requested_cell_mm > 0.05 { requested_cell_mm } else { 0.35 }
-    let min_for_cap = size_mm / 380.0
+    let min_for_cap = size_mm / 520.0
     let max_for_detail = size_mm / 160.0
     std.f64.clamp(req, std.f64.max(0.18, min_for_cap), std.f64.max(0.30, max_for_detail))
 }
@@ -77,6 +77,15 @@ priv fn inside_plaque_shape(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueSha
                 (cx * cx + cy * cy) <= (r * r)
             }
         }
+        .Hexagon => {
+            // Flat-top regular hexagon inscribed in [-half..half].
+            let apothem = half * 0.8660254037844386
+            dy <= apothem && (dy + 1.7320508075688772 * dx) <= (2.0 * apothem)
+        }
+        .Octagon => {
+            // Regular octagon inscribed in [-half..half].
+            (dx + dy) <= (half * 1.4142135623730951)
+        }
     }
 }
 
@@ -87,6 +96,13 @@ priv fn inside_inner_map(x_mm: f64, y_mm: f64, size_mm: f64, shape: PlaqueShape,
     let dy = std.f64.abs(y_mm - half)
     match shape {
         .Circle => (dx * dx + dy * dy) <= (inner_r * inner_r)
+        .Hexagon => {
+            let apothem = inner_r * 0.8660254037844386
+            dy <= apothem && (dy + 1.7320508075688772 * dx) <= (2.0 * apothem)
+        }
+        .Octagon => {
+            dx <= inner_r && dy <= inner_r && (dx + dy) <= (inner_r * 1.4142135623730951)
+        }
         .Rect => {
             x_mm >= frame_mm && x_mm <= size_mm - frame_mm && y_mm >= frame_mm + banner_h_mm && y_mm <= size_mm - frame_mm
         }
@@ -274,12 +290,17 @@ pub fn build_heightfield(map: OsmMap, cfg: BuildConfig) -> (Heightfield, LayerSw
     let label_l = frame_l + rel
     let max_bldg_l = std.num.max<u16>(mm_to_layers(cfg.max_height_mm, lh), bldg_base_l + rel * 2u16)
 
-    let want_title = cfg.title.trim().len() > 0 && !(cfg.shape is .Circle)
+    let is_rect_like = (cfg.shape is .Rect) || (cfg.shape is .Rounded)
+    let want_title = cfg.title.trim().len() > 0 && is_rect_like && cfg.show_frame
     let banner_h_mm = if want_title { std.f64.clamp(actual_size * 0.11, 8.5, 13.5) } else { 0.0 }
-    if cfg.title.trim().len() > 0 && (cfg.shape is .Circle) {
-        warnings.push("Title label omitted on circular plaque shape; switch to Rect or Rounded to emboss title.")
+    if cfg.title.trim().len() > 0 && !want_title {
+        if !cfg.show_frame {
+            warnings.push("Title label omitted when frame border is turned off.")
+        } else {
+            warnings.push("Title label omitted on ${cfg.shape.label()} shape; switch to Rect or Rounded to emboss title.")
+        }
     }
-    let frame_mm = std.f64.max(cfg.frame_width_mm, cfg.profile.min_feature_mm * 2.0)
+    let frame_mm = if cfg.show_frame { std.f64.max(cfg.frame_width_mm, cfg.profile.min_feature_mm * 2.0) } else { 0.0 }
 
     let n_cells = dim * dim
     let mask_plaque = Vec.filled<bool>(n_cells, false)

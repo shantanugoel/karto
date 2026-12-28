@@ -1,8 +1,8 @@
 namespace app
 
-/// Composition root providing all host capabilities (Fs, Process, Env, Clock, Stdio, WindowHost).
+/// Composition root providing all host capabilities (Fs, Process, Env, Clock, Stdio, PoolTasks, WindowHost).
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let args = std.os.args()
         dispatch_cli(args.view_of())
     }

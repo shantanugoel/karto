@@ -268,7 +268,7 @@ test "end-to-end Overpass JSON fixture builds DFM-passing STL" {
 test "demo map builds cleanly for all plaque shapes" {
     let center = GeoCoord.new(40.7580, -73.9855)
     let map = sample_demo_map(center)
-    let shapes: [PlaqueShape; 3] = [.Rect, .Rounded, .Circle]
+    let shapes: [PlaqueShape; 5] = [.Rect, .Rounded, .Circle, .Hexagon, .Octagon]
     for sh in shapes {
         let cfg = BuildConfig {
             center
@@ -293,6 +293,34 @@ test "demo map builds cleanly for all plaque shapes" {
         assert r.passed
         assert plan.total_layers > 0u16
     }
+
+    // Frameless hexagon tile should also mesh into a watertight manifold solid.
+    let fcfg = BuildConfig {
+        center
+        radius_m: 420.0
+        size_mm: 80.0
+        cell_mm: 0.55
+        shape: .Hexagon
+        show_frame: false
+        ..BuildConfig {}
+    }
+    let (hf2, plan2, _) = build_heightfield(map, fcfg)
+    let _ = sanitize_heightfield(mut hf2, fcfg.profile)
+    let r2 = verify_mesh(mesh_heightfield(hf2), fcfg.profile)
+    assert r2.passed
+    assert plan2.bands.len() >= 5u64
+}
+
+test "swap plan recolor switches palette without rebuilding geometry" {
+    let center = GeoCoord.new(40.7580, -73.9855)
+    let map = sample_demo_map(center)
+    let cfg = BuildConfig { center, size_mm: 70.0, cell_mm: 0.65, theme: .ClassicCarto, ..BuildConfig {} }
+    let (_, plan, _) = build_heightfield(map, cfg)
+    let orig_water = plan.bands[0].rgb
+    plan.recolor(.Monochrome)
+    let (_, _, _, _, _, _) = ColorTheme.Monochrome.band_colors()
+    assert plan.bands[0].rgb != orig_water
+    assert plan.bands[0].rgb == Rgb.new(46u8, 48u8, 52u8)
 }
 
 test "font layout enforces printable stroke width" {

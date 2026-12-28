@@ -107,8 +107,29 @@ pub fn render_mesh_3d(
     opts: Render3dOpts,
 ) -> Framebuffer {
     let fb = Framebuffer.new(width, height)
-    fb.clear(opts.bg_r, opts.bg_g, opts.bg_b, 255u8)
-    if width == 0u64 || height == 0u64 || mesh.tris.len() == 0u64 {
+    if width == 0u64 || height == 0u64 {
+        return fb
+    }
+    // Subtle vertical studio gradient backdrop so silhouettes separate cleanly at HiDPI.
+    let base_r = opts.bg_r.to_f32()
+    let base_g = opts.bg_g.to_f32()
+    let base_b = opts.bg_b.to_f32()
+    let h_denom = std.f32.max(1.0, (height - 1u64).to_f32())
+    for y in 0u64..height {
+        let t = y.to_f32() / h_denom
+        let rr = std.f32.clamp(base_r + t * 14.0 - 4.0, 0.0, 255.0).to_u8()
+        let gg = std.f32.clamp(base_g + t * 16.0 - 4.0, 0.0, 255.0).to_u8()
+        let bb = std.f32.clamp(base_b + t * 22.0 - 4.0, 0.0, 255.0).to_u8()
+        let row = y * width
+        for x in 0u64..width {
+            let p = (row + x) * 4u64
+            fb.rgba[p] = rr
+            fb.rgba[p + 1u64] = gg
+            fb.rgba[p + 2u64] = bb
+            fb.rgba[p + 3u64] = 255u8
+        }
+    }
+    if mesh.tris.len() == 0u64 {
         return fb
     }
     let fw = width.to_f32()
@@ -133,14 +154,27 @@ pub fn render_mesh_3d(
         proj_ok[i] = ok
     }
 
-    // Two directional lights + hemisphere ambient for crisp architectural shading.
-    let l1 = math.Vec3.new(0.55, -0.42, 0.72).normalize_or_zero()
-    let l2 = math.Vec3.new(-0.62, 0.58, 0.52).normalize_or_zero()
+    // Two directional lights + hemisphere ambient for crisp architectural separation.
+    let l1 = math.Vec3.new(0.58, -0.38, 0.72).normalize_or_zero()
+    let l2 = math.Vec3.new(-0.66, 0.54, 0.44).normalize_or_zero()
     let eye = cam.eye()
 
     let max_x_i = width.to_i64() - 1
     let max_y_i = height.to_i64() - 1
     let cut_band = std.f32.max(opts.layer_height_mm * 1.15, 0.18)
+
+    if opts.slice_enabled {
+        // Draw subtle cyan cutting-plane frame around the plaque at slice_z_mm.
+        let zc = opts.slice_z_mm
+        let c0 = core.Vec3f.new(bounds.min_x, bounds.min_y, zc)
+        let c1 = core.Vec3f.new(bounds.max_x, bounds.min_y, zc)
+        let c2 = core.Vec3f.new(bounds.max_x, bounds.max_y, zc)
+        let c3 = core.Vec3f.new(bounds.min_x, bounds.max_y, zc)
+        draw_line_3d(mut fb, vp, c0, c1, 56u8, 224u8, 255u8, 0.75)
+        draw_line_3d(mut fb, vp, c1, c2, 56u8, 224u8, 255u8, 0.75)
+        draw_line_3d(mut fb, vp, c2, c3, 56u8, 224u8, 255u8, 0.75)
+        draw_line_3d(mut fb, vp, c3, c0, 56u8, 224u8, 255u8, 0.75)
+    }
 
     for ti in 0u64..mesh.tris.len() {
         let t = mesh.tris[ti]
@@ -197,65 +231,104 @@ pub fn render_mesh_3d(
         let hemi = 0.24 + 0.14 * (n.z * 0.5 + 0.5)
         let shade = std.f32.clamp(hemi + d1 * 0.62 + d2 * 0.28, 0.22, 1.15)
 
+        // Precompute constant face color once per triangle when not slicing or elevation-shaded.
+        let flat_ok = !opts.slice_enabled && !(opts.mode is .Elevation) && !(opts.mode is .Filament)
+        let flat_r: u8 = 0u8
+        let flat_g: u8 = 0u8
+        let flat_b: u8 = 0u8
+        if flat_ok {
+            let (fr, fg, fb_c) = match opts.mode {
+                .Clay => (224.0f32 * shade, 216.0f32 * shade, 204.0f32 * shade)
+                .DfmIssues => if is_overhang {
+                    let os = std.f32.max(shade, 0.78)
+                    (244.0f32 * os, 58.0f32 * os, 58.0f32 * os)
+                } else {
+                    (138.0f32 * shade, 146.0f32 * shade, 158.0f32 * shade)
+                }
+                _ => (200.0f32 * shade, 200.0f32 * shade, 200.0f32 * shade)
+            }
+            flat_r = std.f32.clamp(fr, 0.0, 255.0).to_u8()
+            flat_g = std.f32.clamp(fg, 0.0, 255.0).to_u8()
+            flat_b = std.f32.clamp(fb_c, 0.0, 255.0).to_u8()
+        }
+
+        // Incremental barycentric edge stepping for fast HiDPI CPU rasterization.
+        let dw0_dx = (y2 - y1) * inv_area
+        let dw0_dy = (x1 - x2) * inv_area
+        let dw1_dx = (y0 - y2) * inv_area
+        let dw1_dy = (x2 - x0) * inv_area
+
         let min_x = std.num.max<i64>(0, std.f32.floor(std.f32.min(x0, std.f32.min(x1, x2))).to_i64())
         let max_x = std.num.min<i64>(max_x_i, std.f32.ceil(std.f32.max(x0, std.f32.max(x1, x2))).to_i64())
         let min_y = std.num.max<i64>(0, std.f32.floor(std.f32.min(y0, std.f32.min(y1, y2))).to_i64())
         let max_y = std.num.min<i64>(max_y_i, std.f32.ceil(std.f32.max(y0, std.f32.max(y1, y2))).to_i64())
 
+        let start_fx = min_x.to_f32() + 0.5
+        let start_fy = min_y.to_f32() + 0.5
+        let row_w0 = edge_fn(x1, y1, x2, y2, start_fx, start_fy) * inv_area
+        let row_w1 = edge_fn(x2, y2, x0, y0, start_fx, start_fy) * inv_area
+        let dz_dx = dw0_dx * z0 + dw1_dx * z1 - (dw0_dx + dw1_dx) * z2
+        let dwz_dx = dw0_dx * v0.z + dw1_dx * v1.z - (dw0_dx + dw1_dx) * v2.z
+
         for py in min_y..=max_y {
-            let pfy = py.to_f32() + 0.5
             let row = py.to_u64() * width
+            let w0 = row_w0
+            let w1 = row_w1
+            let pz = w0 * z0 + w1 * z1 + (1.0 - w0 - w1) * z2
+            let wz = w0 * v0.z + w1 * v1.z + (1.0 - w0 - w1) * v2.z
             for px in min_x..=max_x {
-                let pfx = px.to_f32() + 0.5
-                let w0 = edge_fn(x1, y1, x2, y2, pfx, pfy) * inv_area
-                if w0 < 0.0 { continue }
-                let w1 = edge_fn(x2, y2, x0, y0, pfx, pfy) * inv_area
-                if w1 < 0.0 { continue }
-                let w2 = 1.0 - w0 - w1
-                if w2 < 0.0 { continue }
-
-                let pz = w0 * z0 + w1 * z1 + w2 * z2
-                let idx = row + px.to_u64()
-                if pz >= fb.depth[idx] || pz < 0.0 { continue }
-
-                let wz = w0 * v0.z + w1 * v1.z + w2 * v2.z
-                if opts.slice_enabled && wz > opts.slice_z_mm + 0.001 { continue }
-
-                fb.depth[idx] = pz
-
-                let (br, bg, bb) = if opts.slice_enabled && wz >= opts.slice_z_mm - cut_band {
-                    (56.0f32, 224.0f32, 255.0f32)
-                } else {
-                    match opts.mode {
-                        .Filament => {
-                            let rgb = if swaps is .Some(plan) {
-                                plan.color_at_z(wz.to_f64())
+                if w0 >= 0.0 && w1 >= 0.0 && (w0 + w1) <= 1.0 {
+                    let idx = row + px.to_u64()
+                    if pz < fb.depth[idx] && pz >= 0.0 && (!opts.slice_enabled || wz <= opts.slice_z_mm + 0.001) {
+                        fb.depth[idx] = pz
+                        let p = idx * 4u64
+                        if flat_ok {
+                            fb.rgba[p] = flat_r
+                            fb.rgba[p + 1u64] = flat_g
+                            fb.rgba[p + 2u64] = flat_b
+                            fb.rgba[p + 3u64] = 255u8
+                        } else {
+                            let (br, bg, bb) = if opts.slice_enabled && wz >= opts.slice_z_mm - cut_band {
+                                (56.0f32, 224.0f32, 255.0f32)
                             } else {
-                                core.Rgb.new(212u8, 206u8, 194u8)
+                                match opts.mode {
+                                    .Filament => {
+                                        let rgb = if swaps is .Some(plan) {
+                                            plan.color_at_z(wz.to_f64())
+                                        } else {
+                                            core.Rgb.new(212u8, 206u8, 194u8)
+                                        }
+                                        (rgb.r.to_f32() * shade, rgb.g.to_f32() * shade, rgb.b.to_f32() * shade)
+                                    }
+                                    .Clay => (224.0f32 * shade, 216.0f32 * shade, 204.0f32 * shade)
+                                    .Elevation => {
+                                        let (er, eg, eb) = elevation_color((wz - bounds.min_z) / z_span)
+                                        (er * shade, eg * shade, eb * shade)
+                                    }
+                                    .DfmIssues => {
+                                        if is_overhang {
+                                            let os = std.f32.max(shade, 0.78)
+                                            (244.0f32 * os, 58.0f32 * os, 58.0f32 * os)
+                                        } else {
+                                            (138.0f32 * shade, 146.0f32 * shade, 158.0f32 * shade)
+                                        }
+                                    }
+                                }
                             }
-                            (rgb.r.to_f32() * shade, rgb.g.to_f32() * shade, rgb.b.to_f32() * shade)
-                        }
-                        .Clay => (222.0f32 * shade, 214.0f32 * shade, 202.0f32 * shade)
-                        .Elevation => {
-                            let (er, eg, eb) = elevation_color((wz - bounds.min_z) / z_span)
-                            (er * shade, eg * shade, eb * shade)
-                        }
-                        .DfmIssues => {
-                            if is_overhang {
-                                let os = std.f32.max(shade, 0.78)
-                                (244.0f32 * os, 58.0f32 * os, 58.0f32 * os)
-                            } else {
-                                (138.0f32 * shade, 146.0f32 * shade, 158.0f32 * shade)
-                            }
+                            fb.rgba[p] = std.f32.clamp(br, 0.0, 255.0).to_u8()
+                            fb.rgba[p + 1u64] = std.f32.clamp(bg, 0.0, 255.0).to_u8()
+                            fb.rgba[p + 2u64] = std.f32.clamp(bb, 0.0, 255.0).to_u8()
+                            fb.rgba[p + 3u64] = 255u8
                         }
                     }
                 }
-                let p = idx * 4u64
-                fb.rgba[p] = std.f32.clamp(br, 0.0, 255.0).to_u8()
-                fb.rgba[p + 1u64] = std.f32.clamp(bg, 0.0, 255.0).to_u8()
-                fb.rgba[p + 2u64] = std.f32.clamp(bb, 0.0, 255.0).to_u8()
-                fb.rgba[p + 3u64] = 255u8
+                w0 = w0 + dw0_dx
+                w1 = w1 + dw1_dx
+                pz = pz + dz_dx
+                wz = wz + dwz_dx
             }
+            row_w0 = row_w0 + dw0_dy
+            row_w1 = row_w1 + dw1_dy
         }
 
         if opts.show_wireframe && mesh.tris.len() <= 60000u64 {

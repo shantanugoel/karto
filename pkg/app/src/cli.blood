@@ -14,7 +14,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  --lat F64 --lon F64 Explicit center coordinates\n")
     msg.push("  --radius M          Selection radius in meters (default: 400)\n")
     msg.push("  --size MM           Plaque outer size in mm (default: 120)\n")
-    msg.push("  --shape S           rect | rounded | circle (default: rounded)\n")
+    msg.push("  --shape S           rect | rounded | circle | hex | oct (default: rounded)\n")
+    msg.push("  --no-frame          Omit raised border frame (edge-to-edge tile)\n")
     msg.push("  --nozzle MM         Nozzle diameter in mm (default: 0.4)\n")
     msg.push("  --layer-height MM   Layer height in mm (default: 0.2)\n")
     msg.push("  --building-scale X  Building height multiplier (default: 1.0)\n")
@@ -167,7 +168,7 @@ priv fn run_preview(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
     let place = ""
     let has_lat = false
     let has_lon = false
@@ -176,6 +177,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
     let radius_m: f64 = 400.0
     let size_mm: f64 = 120.0
     let shape = core.PlaqueShape.Rounded
+    let show_frame = true
     let nozzle: f64 = 0.4
     let lh: f64 = 0.2
     let b_scale: f64 = 1.0
@@ -226,6 +228,8 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             if flag_val(args, i) is .Some(v) { cache_dir = move v; i = i + 2u64 } else { i = i + 1u64 }
         } else if a == "--demo" {
             use_demo = true; i = i + 1u64
+        } else if a == "--no-frame" {
+            show_frame = false; i = i + 1u64
         } else if a == "--view" {
             open_view = true; i = i + 1u64
         } else if a == "--no-cache" {
@@ -296,6 +300,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
             size_mm
             cell_mm: core.effective_cell_mm(size_mm, 0.35)
             shape
+            show_frame
             building_scale: b_scale
             title
             profile: prof
@@ -356,7 +361,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
     }
 }
 
-pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
     let cache_dir = mapdata.default_cache_dir()
     if args.len() == 0u64 {
         let st = StudioState.new_default(cache_dir)

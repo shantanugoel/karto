@@ -2,12 +2,18 @@ namespace app
 
 test "studio headless UI builds demo map, switches tabs, and scrubs layers" {
     let st = StudioState.new_default("/tmp/mapto3d-test-cache")
-    let scene = ui.Scene.open<StudioMsg>(256u64, 1240.0, 800.0)
+    let scene = ui.Scene.open<StudioMsg>(512u64, 1340.0, 860.0)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
 
-    // Trigger Build Offline Demo through pure update.
-    studio_on_pure(mut st, .BuildDemoMap)
+    // Dynamic viewport resize updates dimensions and marks textures dirty.
+    assert st.update_viewport_size(1600.0, 1000.0, 2.0)
+    assert st.vp_w > 1000.0
+    assert st.dpi == 2.0
+
+    // Trigger demo build directly through pure helper.
+    let demo = core.sample_demo_map(st.center)
+    st.build_from_map(demo, "DEMO CITY")
     assert st.has_model
     assert st.tab is .Preview3d
     assert st.report is .Some(_)
@@ -19,6 +25,11 @@ test "studio headless UI builds demo map, switches tabs, and scrubs layers" {
 
     // Re-draw Preview tab headlessly.
     let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+
+    // Instant palette switch recolors swap plan without losing model.
+    studio_on_pure(mut st, .SetTheme(3u64))
+    assert st.theme_idx == 3u64
+    assert st.view3d_dirty
 
     // Scrub layer slider & toggle display modes.
     studio_on_pure(mut st, .SetSliceLayer(4.0))
@@ -33,6 +44,62 @@ test "studio headless UI builds demo map, switches tabs, and scrubs layers" {
     studio_on_pure(mut st, .SetTab(0u64))
     assert st.tab is .SelectArea
     let _ = scene.step_with(st, mut sh, ui.OutlineText {}, studio_draw)
+}
+
+test "double and triple click select word or entire line in text fields" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    st.search_field.set("Shibuya Tokyo Japan")
+    st.search_field.select(2u64, 2u64)
+
+    // Double-click selects word "Shibuya" (0..7).
+    studio_on_pure(mut st, .FieldMultiClick { target: .Search, clicks: 2u32 })
+    assert st.search_field.selected() == "Shibuya"
+
+    // Triple-click selects whole line.
+    studio_on_pure(mut st, .FieldMultiClick { target: .Search, clicks: 3u32 })
+    assert st.search_field.selected() == "Shibuya Tokyo Japan"
+}
+
+test "type-ahead suggestions navigation, enter-select, and escape-dismiss" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    st.suggestions = [
+        core.GeoSearchResult { display_name: "Tokyo, Japan", short_name: "Tokyo", coord: core.GeoCoord.new(35.6762, 139.6503) },
+        core.GeoSearchResult { display_name: "Kyoto, Japan", short_name: "Kyoto", coord: core.GeoCoord.new(35.0116, 135.7681) },
+    ]
+    st.show_suggestions = true
+    st.suggestion_idx = 0
+
+    studio_on_pure(mut st, .MoveSuggestion(1))
+    assert st.suggestion_idx == 1
+    studio_on_pure(mut st, .SearchSubmit)
+    assert !st.show_suggestions
+    assert st.title_field.value == "Kyoto"
+    assert std.f64.abs(st.center.lat - 35.0116) < 0.001
+
+    st.show_suggestions = true
+    studio_on_pure(mut st, .DismissSuggestions)
+    assert !st.show_suggestions
+}
+
+test "large radius, 5 shapes, frame toggle, and smooth trackpad wheel zoom" {
+    let st = StudioState.new_default("/tmp/mapto3d-test-cache")
+    studio_on_pure(mut st, .SetRadiusQuick(5000.0))
+    assert st.radius_m == 5000.0
+    assert st.zoom <= 13u32
+
+    studio_on_pure(mut st, .SetShape(3u64))
+    assert shape_from_idx(st.shape_idx) is .Hexagon
+    studio_on_pure(mut st, .SetShape(4u64))
+    assert shape_from_idx(st.shape_idx) is .Octagon
+    studio_on_pure(mut st, .ToggleFrame)
+    assert !st.show_frame
+
+    // Small precise trackpad wheel delta should not jump zoom immediately.
+    let z0 = st.zoom
+    studio_on_pure(mut st, .MapWheel { dy: -4.0, precise: true })
+    assert st.zoom == z0
+    studio_on_pure(mut st, .MapWheel { dy: -20.0, precise: true })
+    assert st.zoom == z0 + 1u32
 }
 
 test "slugify_filename creates clean STL stems" {

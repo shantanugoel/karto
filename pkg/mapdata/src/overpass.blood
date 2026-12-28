@@ -4,15 +4,24 @@ pub const OVERPASS_TTL_S: u64 = 86400u64 // 24 hours
 
 /// Builds an Overpass QL query fetching buildings, highways, water/waterways, and parks inside `bbox`.
 pub fn build_overpass_query(bbox: core.GeoBBox) -> str {
+    build_overpass_query_for_radius(bbox, 400.0)
+}
+
+/// Builds an Overpass QL query tuned for `radius_m` (larger city-wide radii skip tiny footpaths so queries stay fast).
+pub fn build_overpass_query_for_radius(bbox: core.GeoBBox, radius_m: f64) -> str {
     let s = core.fmt_fixed(bbox.south, 6u64)
     let w = core.fmt_fixed(bbox.west, 6u64)
     let n = core.fmt_fixed(bbox.north, 6u64)
     let e = core.fmt_fixed(bbox.east, 6u64)
     let box_s = "$s,$w,$n,$e"
-    let q = "[out:json][timeout:25];("
+    let q = "[out:json][timeout:35];("
     q.push("way[\"building\"]($box_s);")
     q.push("relation[\"building\"][\"type\"=\"multipolygon\"]($box_s);")
-    q.push("way[\"highway\"]($box_s);")
+    if radius_m > 1800.0 {
+        q.push("way[\"highway\"~\"motorway|trunk|primary|secondary|tertiary|residential|unclassified|motorway_link|trunk_link|primary_link|secondary_link\"]($box_s);")
+    } else {
+        q.push("way[\"highway\"]($box_s);")
+    }
     q.push("way[\"natural\"=\"water\"]($box_s);")
     q.push("relation[\"natural\"=\"water\"][\"type\"=\"multipolygon\"]($box_s);")
     q.push("way[\"waterway\"~\"river|canal|stream|riverbank\"]($box_s);")
@@ -24,14 +33,20 @@ pub fn build_overpass_query(bbox: core.GeoBBox) -> str {
     q
 }
 
-priv fn quantize_cache_key(bbox: core.GeoBBox) -> str {
-    let sig = "v1|${core.fmt_fixed(bbox.south, 4u64)}|${core.fmt_fixed(bbox.west, 4u64)}|${core.fmt_fixed(bbox.north, 4u64)}|${core.fmt_fixed(bbox.east, 4u64)}"
+priv fn quantize_cache_key(bbox: core.GeoBBox, radius_m: f64) -> str {
+    let mode_tag = if radius_m > 1800.0 { "v2w" } else { "v2" }
+    let sig = "$mode_tag|${core.fmt_fixed(bbox.south, 4u64)}|${core.fmt_fixed(bbox.west, 4u64)}|${core.fmt_fixed(bbox.north, 4u64)}|${core.fmt_fixed(bbox.east, 4u64)}"
     "overpass/${hash_key_hex(sig)}.json"
 }
 
 /// Fetches raw Overpass JSON for `bbox` using disk cache and automatic mirror fallback.
 pub fn fetch_overpass_raw(bbox: core.GeoBBox, opts: FetchOpts) -> (str, bool) needs { MapHttp, MapCache } fails { MapIoError } {
-    let key = quantize_cache_key(bbox)
+    fetch_overpass_raw_for_radius(bbox, 400.0, opts)?
+}
+
+/// Fetches raw Overpass JSON tuned for `radius_m` using disk cache and automatic mirror fallback.
+pub fn fetch_overpass_raw_for_radius(bbox: core.GeoBBox, radius_m: f64, opts: FetchOpts) -> (str, bool) needs { MapHttp, MapCache } fails { MapIoError } {
+    let key = quantize_cache_key(bbox, radius_m)
     if opts.use_cache && !opts.refresh {
         if MapCache.read(key, OVERPASS_TTL_S, opts.offline) is .Some(cached) {
             let text = std.text.from_utf8_slice(cached.view_of()) catch { _ =>
@@ -43,16 +58,17 @@ pub fn fetch_overpass_raw(bbox: core.GeoBBox, opts: FetchOpts) -> (str, bool) ne
     if opts.offline {
         fail MapIoError.OfflineMiss { msg: "map area not found in offline cache" }
     }
-    let query = build_overpass_query(bbox)
+    let query = build_overpass_query_for_radius(bbox, radius_m)
     let form_body = "data=${url_encode(query)}"
     let mirrors: [str; 2] = [
         "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
     ]
     let last_err = MapIoError.Network { msg: "all Overpass mirrors failed" }
+    let eff_timeout = if radius_m > 1800.0 { std.num.max<u64>(opts.timeout_s, 40u64) } else { opts.timeout_s }
     for url in mirrors {
         let res = try {
-            MapHttp.post_form_bytes(url, form_body, DEFAULT_USER_AGENT, opts.timeout_s)?
+            MapHttp.post_form_bytes(url, form_body, DEFAULT_USER_AGENT, eff_timeout)?
         } catch {
             e => {
                 last_err = e
@@ -82,7 +98,7 @@ pub fn fetch_overpass_raw(bbox: core.GeoBBox, opts: FetchOpts) -> (str, bool) ne
 /// Returns `(map, from_cache)`.
 pub fn fetch_osm_map(center: core.GeoCoord, radius_m: f64, opts: FetchOpts) -> (core.OsmMap, bool) needs { MapHttp, MapCache } fails { MapIoError, core.CoreError } {
     let bbox = core.bbox_for_radius(center, radius_m, 1.08)
-    let (json_text, from_cache) = fetch_overpass_raw(bbox, opts)?
+    let (json_text, from_cache) = fetch_overpass_raw_for_radius(bbox, radius_m, opts)?
     let map = core.parse_overpass_json(json_text)?
     (move map, from_cache)
 }

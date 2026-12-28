@@ -49,8 +49,9 @@ Offending overhang triangles and problem edges are returned in `DfmReport` so th
 ## MapTo3D Studio & Viewer Architecture
 
 - **Pure UI state & view**: `studio_draw` and `studio_on_pure` hold zero I/O effects and are exercised headlessly in `studio_tests.blood` using `ui.Scene.open`, `ui.FakeShell`, and `ui.OutlineText`.
-- **Effect isolation via `PendingIo`**: Buttons and gestures set `state.pending_io` (`Search`, `FetchTiles`, `RefreshTiles`, `BuildLive`, `ExportStl`). `run_studio` drives `step_host_with` -> `present` -> `poll_inputs_with`, drains `state.process_pending_io()` under the live `MapHttp`/`MapCache`/`Fs` layers, uploads updated RGBA8 buffers via `ui.WindowHost.image`, and calls `scene.invalidate()`.
-- **Responsive rendering**: 2D map panning reuses RAM-cached decoded 256x256 OSM tiles (with a dark cartographic graticule fallback when offline). 3D orbiting renders at half resolution (`320x240`) while dragging and settles to crisp full resolution (`640x480`) on release.
+- **Non-blocking background workers**: `run_studio` opens a `std.tasks.scope` under `std.tasks.PoolTasks` with two persistent worker tasks communicating over `std.sync.Channel` (`job_worker` for Nominatim search/type-ahead, Overpass fetching, heightfield meshing, and DFM verification; `tile_worker` for streaming decoded 256x256 OSM PNG tiles). The UI loop never blocks, renders animated `ui.kit.spinner` progress indicators, and caches the parsed `OsmMap` in RAM so parameter rebuilds skip re-fetching Overpass.
+- **Dynamic HiDPI viewport sizing**: Both the 2D map selector (5 shapes: `Rect`, `Rounded`, `Circle`, `Hexagon`, `Octagon`, optional frameless border, 100 m to 5000 m radius with auto-fit zoom and smooth trackpad wheel accumulation) and the 3D preview dynamically resize with the window (`scene.slab.v.vw`/`vh`). The 2D map renders 1:1 to logical viewport pixels; the 3D preview renders at Retina `dpi` (up to `1600x1100` settled) with incremental barycentric edge stepping, dropping to half resolution only while dragging.
+- **Search & text editing**: `studio_text_field` adds Enter-to-submit, live debounced Nominatim type-ahead autocomplete (`Up`/`Down`/`Enter`/`Escape`), clear button, and double-click word / triple-click select-all selection via `ui.edit_run` and `TextField.select_all`.
 
 ## Transport Tradeoff
 

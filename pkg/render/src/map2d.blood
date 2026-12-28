@@ -42,6 +42,13 @@ priv fn find_tile(tiles: [CachedMapTile], z: u32, x: u32, y: u32) -> Option<view
     .None
 }
 
+/// Returns true when the true ground footprint for `radius_m` extends beyond the viewport edges.
+pub fn crop_exceeds_view(width: u64, height: u64, lat: f64, zoom: u32, radius_m: f64) -> bool {
+    let mpp = std.f64.max(0.05, core.meters_per_pixel(lat, zoom))
+    let half_px = radius_m / mpp
+    half_px > std.num.min<u64>(width, height).to_f64() * 0.49
+}
+
 priv fn inside_footprint_px(dx: f32, dy: f32, half_px: f32, shape: core.PlaqueShape) -> bool {
     let ax = std.f32.abs(dx)
     let ay = std.f32.abs(dy)
@@ -60,6 +67,11 @@ priv fn inside_footprint_px(dx: f32, dy: f32, half_px: f32, shape: core.PlaqueSh
                 (cx * cx + cy * cy) <= (r * r)
             }
         }
+        .Hexagon => {
+            let apothem = half_px * 0.8660254
+            ay <= apothem && (ay + 1.7320508 * ax) <= (2.0 * apothem)
+        }
+        .Octagon => (ax + ay) <= (half_px * 1.4142136)
     }
 }
 
@@ -119,9 +131,9 @@ pub fn render_map_viewport(
         }
     }
 
-    // Selection footprint overlay scaled accurately by ground meters/pixel.
+    // Selection footprint overlay scaled accurately by ground meters/pixel (never falsely clamped).
     let mpp = core.meters_per_pixel(center.lat, zoom)
-    let half_px = std.f32.clamp((radius_m / std.f64.max(0.05, mpp)).to_f32(), 12.0, std.num.min<f32>(width.to_f32(), height.to_f32()) * 0.48)
+    let half_px = std.f32.max(8.0, (radius_m / std.f64.max(0.05, mpp)).to_f32())
     let fcx = width.to_f32() * 0.5
     let fcy = height.to_f32() * 0.5
 
@@ -148,6 +160,33 @@ pub fn render_map_viewport(
     match shape {
         .Rect => fb.draw_rect_outline(lx, ty_b, rx, by_b, 248u8, 128u8, 64u8, 0.95)
         .Circle => fb.draw_circle_outline(fcx, fcy, half_px, 248u8, 128u8, 64u8, 0.95)
+        .Hexagon => {
+            let ap = half_px * 0.8660254
+            let hx = half_px * 0.5
+            let pts: [(i64, i64); 6] = [
+                (std.f32.round(fcx - hx).to_i64(), std.f32.round(fcy - ap).to_i64()),
+                (std.f32.round(fcx + hx).to_i64(), std.f32.round(fcy - ap).to_i64()),
+                (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy).to_i64()),
+                (std.f32.round(fcx + hx).to_i64(), std.f32.round(fcy + ap).to_i64()),
+                (std.f32.round(fcx - hx).to_i64(), std.f32.round(fcy + ap).to_i64()),
+                (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy).to_i64()),
+            ]
+            fb.draw_poly_outline(pts, 248u8, 128u8, 64u8, 0.95)
+        }
+        .Octagon => {
+            let cut = half_px * 0.4142136
+            let pts: [(i64, i64); 8] = [
+                (std.f32.round(fcx - cut).to_i64(), std.f32.round(fcy - half_px).to_i64()),
+                (std.f32.round(fcx + cut).to_i64(), std.f32.round(fcy - half_px).to_i64()),
+                (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy - cut).to_i64()),
+                (std.f32.round(fcx + half_px).to_i64(), std.f32.round(fcy + cut).to_i64()),
+                (std.f32.round(fcx + cut).to_i64(), std.f32.round(fcy + half_px).to_i64()),
+                (std.f32.round(fcx - cut).to_i64(), std.f32.round(fcy + half_px).to_i64()),
+                (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy + cut).to_i64()),
+                (std.f32.round(fcx - half_px).to_i64(), std.f32.round(fcy - cut).to_i64()),
+            ]
+            fb.draw_poly_outline(pts, 248u8, 128u8, 64u8, 0.95)
+        }
         .Rounded => {
             // Rounded-square outline using straight sides + 4 quarter arcs.
             let cr = half_px * 0.16

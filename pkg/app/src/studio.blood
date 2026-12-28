@@ -1,12 +1,11 @@
 namespace app
 
-pub const MAP_VIEW_W: u64 = 640u64
-pub const MAP_VIEW_H: u64 = 480u64
-pub const VIEW3D_FULL_W: u64 = 640u64
-pub const VIEW3D_FULL_H: u64 = 480u64
-pub const VIEW3D_DRAG_W: u64 = 320u64
-pub const VIEW3D_DRAG_H: u64 = 240u64
-priv const MAX_RAM_TILES: u64 = 48u64
+pub const DEFAULT_VP_W: f32 = 880.0
+pub const DEFAULT_VP_H: f32 = 640.0
+priv const SIDEBAR_W: f32 = 356.0
+priv const CHROME_H: f32 = 178.0
+priv const MAX_RAM_TILES: u64 = 96u64
+priv const SEARCH_DEBOUNCE_NS: u64 = 320_000_000u64
 
 @derive(Copy, Eq, Show)
 pub enum StudioTab {
@@ -14,21 +13,37 @@ pub enum StudioTab {
     Preview3d
 }
 
+@derive(Copy, Eq, Show)
+pub enum TextFieldId {
+    Search
+    Title
+    Export
+}
+
 pub enum StudioMsg {
     SetTab(u64)
     SearchEdit(ui.FieldChange)
-    RunSearch
+    SearchSubmit
+    ClearSearch
+    PickSuggestion(u64)
+    MoveSuggestion(i64)
+    DismissSuggestions
+    FieldMultiClick { target: TextFieldId, clicks: u32 }
     ApplyPreset(u64)
     ZoomIn
     ZoomOut
+    FitZoom
     RefreshTiles
     MapPointerDown { x: f32, y: f32 }
     MapPointerMove { x: f32, y: f32 }
     MapPointerUp
-    MapWheel(f32)
+    MapWheel { dy: f32, precise: bool }
     SetRadius(f32)
+    SetRadiusQuick(f32)
     SetShape(u64)
     SetSizeMm(f32)
+    SetDetail(u64)
+    ToggleFrame
     SetNozzle(u64)
     SetLayerHeight(u64)
     SetBuildingScale(f32)
@@ -40,7 +55,7 @@ pub enum StudioMsg {
     View3dPointerDown { x: f32, y: f32, pan: bool }
     View3dPointerMove { x: f32, y: f32 }
     View3dPointerUp
-    View3dWheel(f32)
+    View3dWheel { dy: f32, precise: bool }
     SetShadingMode(u64)
     ToggleSlice
     SetSliceLayer(f32)
@@ -57,7 +72,49 @@ pub enum PendingIo {
     FetchTiles
     RefreshTiles
     BuildLive
+    BuildDemo
     ExportStl
+}
+
+/// Request sent to the background job worker (keeps UI fully responsive during HTTP + meshing).
+pub enum JobReq {
+    Search { seq: u64, query: str }
+    Build {
+        seq: u64
+        cfg: core.BuildConfig
+        label: str
+        use_demo: bool
+        cached_osm: Option<core.OsmMap>
+        osm_key: str
+    }
+}
+
+/// Response returned from the background job worker.
+pub enum JobRes {
+    SearchResults { seq: u64, query: str, hits: Vec<core.GeoSearchResult>, err: str }
+    BuildDone {
+        seq: u64
+        label: str
+        mesh: core.Mesh
+        report: core.DfmReport
+        plan: core.LayerSwapPlan
+        warnings: Vec<str>
+        osm_map: core.OsmMap
+        osm_key: str
+        from_cache: bool
+        err: str
+    }
+}
+
+/// Request sent to the background tile fetcher worker.
+pub struct TileReq {
+    pub coords: Vec<(u32, u32, u32)>
+    pub refresh: bool
+}
+
+/// Single decoded map tile streamed back to the UI thread.
+pub struct TileRes {
+    pub tile: render.CachedMapTile
 }
 
 pub struct StudioState {
@@ -65,37 +122,56 @@ pub struct StudioState {
     pub host_handle: u64 = 0u64
     pub map_img: ui.ImageId = ui.ImageId.none()
     pub view3d_img: ui.ImageId = ui.ImageId.none()
+    pub vp_w: f32 = DEFAULT_VP_W
+    pub vp_h: f32 = DEFAULT_VP_H
+    pub dpi: f32 = 1.0
     pub cache_dir: str = ""
     pub presets: Vec<LocationPreset> = []
     pub search_field: ui.TextField = ui.TextField {}
     pub title_field: ui.TextField = ui.TextField {}
     pub export_field: ui.TextField = ui.TextField {}
 
+    // Type-ahead search autocomplete state.
+    pub suggestions: Vec<core.GeoSearchResult> = []
+    pub suggestion_idx: i64 = -1
+    pub show_suggestions: bool = false
+    pub search_debounce_pending: bool = false
+    pub search_last_edit_ns: u64 = 0u64
+    pub search_seq: u64 = 0u64
+    pub searching: bool = false
+
     // Selected geographic area and print settings.
     pub center: core.GeoCoord = core.GeoCoord { lat: 35.6595, lon: 139.7005 }
     pub zoom: u32 = 15u32
     pub radius_m: f32 = 380.0
-    pub shape_idx: u64 = 1u64 // 0=Rect, 1=Rounded, 2=Circle
+    pub shape_idx: u64 = 1u64 // 0=Rect, 1=Rounded, 2=Circle, 3=Hex, 4=Oct
     pub size_mm: f32 = 120.0
+    pub detail_idx: u64 = 1u64 // 0=Fast, 1=Std, 2=Fine
+    pub show_frame: bool = true
     pub nozzle_idx: u64 = 1u64 // 0=0.25, 1=0.40, 2=0.60
     pub layer_idx: u64 = 1u64 // 0=0.12, 1=0.20, 2=0.28
     pub building_scale: f32 = 1.0
     pub theme_idx: u64 = 0u64
 
-    // Active pointer drag state.
+    // Active pointer drag and wheel accumulation state.
     pub map_dragging: bool = false
     pub map_last_x: f32 = 0.0
     pub map_last_y: f32 = 0.0
+    pub map_wheel_accum: f32 = 0.0
     pub v3_dragging: bool = false
     pub v3_pan_mode: bool = false
     pub v3_last_x: f32 = 0.0
     pub v3_last_y: f32 = 0.0
 
-    // Cached 2D map tiles in RAM for smooth panning.
+    // Cached 2D map tiles in RAM and cached parsed OSM map for instant parameter rebuilds.
     pub ram_tiles: Vec<render.CachedMapTile> = []
+    pub cached_osm: Option<core.OsmMap> = .None
+    pub cached_osm_key: str = ""
 
     // Active generated/loaded 3D model state.
     pub has_model: bool = false
+    pub building: bool = false
+    pub build_seq: u64 = 0u64
     pub model_name: str = ""
     pub mesh: core.Mesh = core.Mesh.empty()
     pub report: Option<core.DfmReport> = .None
@@ -111,12 +187,14 @@ pub struct StudioState {
     pub show_wireframe: bool = false
 
     // Status feedback.
-    pub status_msg: str = "Pick a city or drag the map, then click Build 3D Map."
+    pub status_msg: str = "Pick a city, drag the map, or search above, then click Build 3D Map."
     pub status_is_err: bool = false
     pub export_msg: str = ""
     pub map_dirty: bool = true
     pub view3d_dirty: bool = false
     pub pending_io: PendingIo = .None
+    pub pending_tiles_refresh: bool = false
+    pub tiles_loading: bool = false
 }
 
 pub fn StudioState.new_default(cache_dir: str) -> StudioState {
@@ -134,6 +212,8 @@ pub fn shape_from_idx(idx: u64) -> core.PlaqueShape {
     match idx {
         0u64 => .Rect
         2u64 => .Circle
+        3u64 => .Hexagon
+        4u64 => .Octagon
         _ => .Rounded
     }
 }
@@ -144,6 +224,14 @@ pub fn theme_from_idx(idx: u64) -> core.ColorTheme {
         2u64 => .Topographic
         3u64 => .Monochrome
         _ => .ClassicCarto
+    }
+}
+
+pub fn detail_cell_mm(idx: u64) -> f64 {
+    match idx {
+        0u64 => 0.55
+        2u64 => 0.24
+        _ => 0.36
     }
 }
 
@@ -182,14 +270,47 @@ pub fn StudioState.current_config(s: StudioState) -> core.BuildConfig {
         center: s.center
         radius_m: s.radius_m.to_f64()
         size_mm: s.size_mm.to_f64()
-        cell_mm: core.effective_cell_mm(s.size_mm.to_f64(), 0.38)
+        cell_mm: core.effective_cell_mm(s.size_mm.to_f64(), detail_cell_mm(s.detail_idx))
         shape: shape_from_idx(s.shape_idx)
+        show_frame: s.show_frame
         building_scale: s.building_scale.to_f64()
         title: s.title_field.value.clone()
         profile: prof
         theme: theme_from_idx(s.theme_idx)
         ..core.BuildConfig {}
     }
+}
+
+pub fn StudioState.current_osm_key(s: StudioState) -> str {
+    let lat_s = core.fmt_fixed(s.center.lat, 4u64)
+    let lon_s = core.fmt_fixed(s.center.lon, 4u64)
+    let rad_s = core.fmt_fixed(s.radius_m.to_f64(), 0u64)
+    "$lat_s|$lon_s|$rad_s"
+}
+
+pub fn StudioState.fit_zoom_to_radius(mut s: StudioState) {
+    let min_dim = std.f32.min(s.vp_w, s.vp_h).to_f64()
+    let target_zoom = core.zoom_for_radius(s.center.lat, s.radius_m.to_f64(), std.f64.max(240.0, min_dim))
+    if target_zoom != s.zoom {
+        s.zoom = target_zoom
+        s.map_dirty = true
+        s.pending_io = .FetchTiles
+    }
+}
+
+pub fn StudioState.update_viewport_size(mut s: StudioState, win_w: f32, win_h: f32, dpi: f32) -> bool {
+    let next_w = std.f32.clamp(win_w - SIDEBAR_W - 44.0, 420.0, 2200.0)
+    let next_h = std.f32.clamp(win_h - CHROME_H, 320.0, 1500.0)
+    let next_dpi = std.f32.clamp(dpi, 1.0, 2.0)
+    let changed = std.f32.abs(next_w - s.vp_w) >= 2.0 || std.f32.abs(next_h - s.vp_h) >= 2.0 || std.f32.abs(next_dpi - s.dpi) >= 0.05
+    if changed {
+        s.vp_w = next_w
+        s.vp_h = next_h
+        s.dpi = next_dpi
+        s.map_dirty = true
+        if s.has_model { s.view3d_dirty = true }
+    }
+    changed
 }
 
 pub fn StudioState.apply_built_model(
@@ -222,7 +343,7 @@ pub fn StudioState.apply_built_model(
     s.export_msg = ""
 }
 
-/// Builds a model from an `OsmMap` purely (shared by live build, demo build, and headless UI tests).
+/// Builds a model from an `OsmMap` purely (shared by headless UI tests and CLI).
 pub fn StudioState.build_from_map(mut s: StudioState, map: core.OsmMap, label: str) {
     let cfg = s.current_config()
     let (hf, plan, warnings) = core.build_heightfield(map, cfg)
@@ -247,24 +368,14 @@ priv fn has_ram_tile(tiles: [render.CachedMapTile], z: u32, x: u32, y: u32) -> b
     false
 }
 
-/// Ensures visible OSM raster tiles are loaded into RAM (never fails hard; falls back gracefully).
-pub fn StudioState.sync_visible_tiles(mut s: StudioState, refresh: bool) needs { mapdata.MapHttp, mapdata.MapCache } {
-    let coords = render.visible_tile_coords(MAP_VIEW_W, MAP_VIEW_H, s.center, s.zoom)
-    let opts = mapdata.FetchOpts { refresh, timeout_s: 8u64, ..mapdata.FetchOpts.default() }
-    for c in coords {
-        if !refresh && has_ram_tile(s.ram_tiles.view_of(), c.0, c.1, c.2) { continue }
-        let res = try {
-            mapdata.fetch_osm_tile(mapdata.TileCoord { z: c.0, x: c.1, y: c.2 }, opts)?
-        } catch {
-            _ => continue
-        }
-        if s.ram_tiles.len() >= MAX_RAM_TILES {
-            let kept = s.ram_tiles.slice(1u64, s.ram_tiles.len())
-            s.ram_tiles = move kept
-        }
-        s.ram_tiles.push(render.CachedMapTile { z: c.0, x: c.1, y: c.2, w: res.w, h: res.h, rgba: move res.rgba })
+priv fn apply_multi_click(mut f: ui.TextField, clicks: u32) {
+    if clicks >= 3u32 {
+        f.select_all()
+    } else if clicks == 2u32 {
+        let bytes = std.bytes.of_str(f.value)
+        let (lo, hi) = ui.edit_run(bytes.view_of(), 0u64, bytes.len(), f.selection.caret)
+        f.select(lo, hi)
     }
-    s.map_dirty = true
 }
 
 priv fn upload_fb(s: StudioState, img_id: ui.ImageId, fb: render.Framebuffer) needs { ui.WindowHost } {
@@ -274,9 +385,11 @@ priv fn upload_fb(s: StudioState, img_id: ui.ImageId, fb: render.Framebuffer) ne
 
 pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.WindowHost } {
     if s.map_dirty {
+        let mw = std.f32.round(s.vp_w).to_u64()
+        let mh = std.f32.round(s.vp_h).to_u64()
         let fb = render.render_map_viewport(
-            MAP_VIEW_W,
-            MAP_VIEW_H,
+            mw,
+            mh,
             s.center,
             s.zoom,
             s.radius_m.to_f64(),
@@ -287,8 +400,10 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
         s.map_dirty = false
     }
     if s.view3d_dirty {
-        let w = if fast_3d { VIEW3D_DRAG_W } else { VIEW3D_FULL_W }
-        let h = if fast_3d { VIEW3D_DRAG_H } else { VIEW3D_FULL_H }
+        let full_w = std.num.clamp<u64>(std.f32.round(s.vp_w * s.dpi).to_u64(), 640u64, 1600u64)
+        let full_h = std.num.clamp<u64>(std.f32.round(s.vp_h * s.dpi).to_u64(), 480u64, 1100u64)
+        let w = if fast_3d { std.num.max<u64>(320u64, full_w / 2u64) } else { full_w }
+        let h = if fast_3d { std.num.max<u64>(240u64, full_h / 2u64) } else { full_h }
         let lh = s.current_profile().layer_height_mm.to_f32()
         let opts = render.Render3dOpts {
             mode: shading_from_idx(s.shading_idx)
@@ -306,7 +421,23 @@ pub fn StudioState.flush_textures(mut s: StudioState, fast_3d: bool) needs { ui.
     }
 }
 
-/// Pure update function (used directly by headless UI tests and wrapped by live `studio_on_live`).
+priv fn select_suggestion(mut s: StudioState, idx: u64) {
+    if idx >= s.suggestions.len() { return }
+    let hit = s.suggestions[idx]
+    s.center = hit.coord
+    s.title_field.set(hit.short_name)
+    s.search_field.set(hit.short_name)
+    s.show_suggestions = false
+    s.suggestion_idx = -1
+    s.search_debounce_pending = false
+    s.fit_zoom_to_radius()
+    s.map_dirty = true
+    s.pending_io = .FetchTiles
+    s.status_is_err = false
+    s.status_msg = "Selected: ${hit.short_name}. Drag to fine-tune, then Build 3D Map."
+}
+
+/// Pure update function (zero I/O effects; testable headlessly under `ui.FakeShell`).
 pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
     match move msg {
         .SetTab(i) => {
@@ -314,11 +445,63 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             if s.tab is .Preview3d && s.has_model { s.view3d_dirty = true }
             if s.tab is .SelectArea { s.map_dirty = true }
         }
-        .RunSearch => { s.pending_io = .Search }
-        .RefreshTiles => { s.pending_io = .RefreshTiles }
+        .SearchEdit(ch) => {
+            let prev = s.search_field.value.clone()
+            let _ = s.search_field.apply_change(ch)
+            if s.search_field.value != prev {
+                let q_len = s.search_field.value.trim().len()
+                if q_len >= 3u64 {
+                    s.search_debounce_pending = true
+                    s.search_last_edit_ns = ch.time_ns
+                } else {
+                    s.search_debounce_pending = false
+                    s.suggestions.clear()
+                    s.show_suggestions = false
+                    s.suggestion_idx = -1
+                }
+            }
+        }
+        .SearchSubmit => {
+            if s.show_suggestions && s.suggestion_idx >= 0 && s.suggestion_idx.to_u64() < s.suggestions.len() {
+                select_suggestion(mut s, s.suggestion_idx.to_u64())
+            } else {
+                s.search_debounce_pending = false
+                s.pending_io = .Search
+            }
+        }
+        .ClearSearch => {
+            s.search_field.set("")
+            s.suggestions.clear()
+            s.show_suggestions = false
+            s.suggestion_idx = -1
+            s.search_debounce_pending = false
+        }
+        .PickSuggestion(idx) => {
+            select_suggestion(mut s, idx)
+        }
+        .MoveSuggestion(delta) => {
+            let n = s.suggestions.len().to_i64()
+            if n > 0 {
+                s.show_suggestions = true
+                let next = s.suggestion_idx + delta
+                s.suggestion_idx = if next < 0 { n - 1 } else if next >= n { 0 } else { next }
+            }
+        }
+        .DismissSuggestions => {
+            s.show_suggestions = false
+            s.suggestion_idx = -1
+        }
+        .FieldMultiClick { target, clicks } => {
+            match target {
+                .Search => apply_multi_click(mut s.search_field, clicks)
+                .Title => apply_multi_click(mut s.title_field, clicks)
+                .Export => apply_multi_click(mut s.export_field, clicks)
+            }
+        }
+        .RefreshTiles => { s.pending_io = .RefreshTiles; s.pending_tiles_refresh = true }
         .BuildLiveMap => { s.pending_io = .BuildLive }
+        .BuildDemoMap => { s.pending_io = .BuildDemo }
         .ExportStl => { s.pending_io = .ExportStl }
-        .SearchEdit(ch) => { let _ = s.search_field.apply_change(ch) }
         .TitleEdit(ch) => { let _ = s.title_field.apply_change(ch) }
         .ExportEdit(ch) => { let _ = s.export_field.apply_change(ch) }
         .ApplyPreset(idx) => {
@@ -328,13 +511,14 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
                 s.radius_m = p.radius_m.to_f32()
                 s.zoom = p.zoom
                 s.title_field.set(p.title)
+                s.show_suggestions = false
                 s.map_dirty = true
                 if p.demo_only {
-                    let demo = core.sample_demo_map(s.center)
-                    s.build_from_map(demo, "DEMO CITY")
+                    s.pending_io = .BuildDemo
                 } else {
                     s.status_is_err = false
                     s.status_msg = "Moved to ${p.name}. Drag to refine, then Build 3D Map."
+                    s.fit_zoom_to_radius()
                     s.pending_io = .FetchTiles
                 }
             }
@@ -347,7 +531,13 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             if s.zoom > 10u32 { s.zoom = s.zoom - 1u32; s.pending_io = .FetchTiles }
             s.map_dirty = true
         }
+        .FitZoom => {
+            s.fit_zoom_to_radius()
+            s.map_dirty = true
+            s.pending_io = .FetchTiles
+        }
         .MapPointerDown { x, y } => {
+            s.show_suggestions = false
             s.map_dragging = true
             s.map_last_x = x
             s.map_last_y = y
@@ -364,21 +554,49 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             }
         }
         .MapPointerUp => { s.map_dragging = false; s.map_dirty = true; s.pending_io = .FetchTiles }
-        .MapWheel(dy) => {
-            if dy < -0.5 && s.zoom < 18u32 { s.zoom = s.zoom + 1u32; s.map_dirty = true; s.pending_io = .FetchTiles }
-            if dy > 0.5 && s.zoom > 10u32 { s.zoom = s.zoom - 1u32; s.map_dirty = true; s.pending_io = .FetchTiles }
+        .MapWheel { dy, precise } => {
+            let threshold: f32 = if precise { 22.0 } else { 1.0 }
+            s.map_wheel_accum = s.map_wheel_accum + dy
+            if s.map_wheel_accum <= -threshold {
+                s.map_wheel_accum = 0.0
+                if s.zoom < 18u32 { s.zoom = s.zoom + 1u32; s.map_dirty = true; s.pending_io = .FetchTiles }
+            } else if s.map_wheel_accum >= threshold {
+                s.map_wheel_accum = 0.0
+                if s.zoom > 10u32 { s.zoom = s.zoom - 1u32; s.map_dirty = true; s.pending_io = .FetchTiles }
+            }
         }
-        .SetRadius(r) => { s.radius_m = r; s.map_dirty = true }
+        .SetRadius(r) => {
+            s.radius_m = std.f32.clamp(r, 100.0, 5000.0)
+            s.map_dirty = true
+            let min_dim = std.f32.min(s.vp_w, s.vp_h)
+            let mpp = core.meters_per_pixel(s.center.lat, s.zoom).to_f32()
+            let diam_px = (s.radius_m * 2.0) / std.f32.max(0.05, mpp)
+            if diam_px > min_dim * 0.90 || diam_px < min_dim * 0.14 {
+                s.fit_zoom_to_radius()
+            }
+        }
+        .SetRadiusQuick(r) => {
+            s.radius_m = std.f32.clamp(r, 100.0, 5000.0)
+            s.fit_zoom_to_radius()
+            s.map_dirty = true
+            s.pending_io = .FetchTiles
+        }
         .SetShape(i) => { s.shape_idx = i; s.map_dirty = true }
         .SetSizeMm(v) => { s.size_mm = v }
+        .SetDetail(i) => { s.detail_idx = i }
+        .ToggleFrame => { s.show_frame = !s.show_frame }
         .SetNozzle(i) => { s.nozzle_idx = i }
         .SetLayerHeight(i) => { s.layer_idx = i }
         .SetBuildingScale(v) => { s.building_scale = v }
-        .SetTheme(i) => { s.theme_idx = i }
-        .BuildDemoMap => {
-            let demo = core.sample_demo_map(s.center)
-            let lbl = if s.title_field.value.trim().len() > 0 { s.title_field.value.clone() } else { "DEMO CITY" }
-            s.build_from_map(demo, lbl)
+        .SetTheme(i) => {
+            s.theme_idx = i
+            // Instant palette preview on Tab 2 without rebuilding geometry.
+            if s.swap_plan is .Some(plan) {
+                let updated = plan.clone()
+                updated.recolor(theme_from_idx(i))
+                s.swap_plan = .Some(move updated)
+                s.view3d_dirty = true
+            }
         }
         .CamPreset(i) => {
             match i {
@@ -413,8 +631,9 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
             s.v3_dragging = false
             s.view3d_dirty = true
         }
-        .View3dWheel(dy) => {
-            s.cam.zoom(-dy * 0.25)
+        .View3dWheel { dy, precise } => {
+            let scale: f32 = if precise { 0.04 } else { 0.35 }
+            s.cam.zoom(-dy * scale)
             s.view3d_dirty = true
         }
         .SetShadingMode(i) => { s.shading_idx = i; s.view3d_dirty = true }
@@ -436,104 +655,30 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
     }
 }
 
-/// Executes any pending I/O request queued by pure UI updates.
-pub fn StudioState.process_pending_io(mut s: StudioState) needs { std.sys.Fs, mapdata.MapHttp, mapdata.MapCache } {
-    let act = s.pending_io
-    s.pending_io = .None
-    match act {
-        .None => {}
-        .FetchTiles => { s.sync_visible_tiles(false) }
-        .RefreshTiles => {
-            s.sync_visible_tiles(true)
-            s.status_is_err = false
-            s.status_msg = "Map tiles refreshed."
-        }
-        .Search => {
-            let q = s.search_field.value.trim()
-            if q.len() > 0u64 {
-                let res = try {
-                    mapdata.search_places(q, mapdata.FetchOpts.default())?
-                } catch {
-                    mapdata.MapIoError.Network { msg } => { s.status_is_err = true; s.status_msg = "Search network error: $msg"; return }
-                    mapdata.MapIoError.HttpStatus { msg, .. } => { s.status_is_err = true; s.status_msg = "Search failed: $msg"; return }
-                    mapdata.MapIoError.RateLimited { msg } => { s.status_is_err = true; s.status_msg = "Rate limited: $msg"; return }
-                    mapdata.MapIoError.NotFound { msg } => { s.status_is_err = true; s.status_msg = "Not found: $msg"; return }
-                    mapdata.MapIoError.OfflineMiss { msg } => { s.status_is_err = true; s.status_msg = "Offline miss: $msg"; return }
-                    mapdata.MapIoError.CacheIo { msg } => { s.status_is_err = true; s.status_msg = "Cache error: $msg"; return }
-                    mapdata.MapIoError.DecodeError { msg } => { s.status_is_err = true; s.status_msg = "Decode error: $msg"; return }
-                    core.CoreError.MalformedJson { msg } => { s.status_is_err = true; s.status_msg = "Bad search JSON: $msg"; return }
-                    _ => { s.status_is_err = true; s.status_msg = "Search failed"; return }
-                }
-                if res.len() > 0u64 {
-                    s.center = res[0].coord
-                    s.zoom = core.zoom_for_radius(s.center.lat, s.radius_m.to_f64(), MAP_VIEW_H.to_f64())
-                    s.title_field.set(res[0].short_name)
-                    s.status_is_err = false
-                    s.status_msg = "Found: ${res[0].short_name}"
-                    s.sync_visible_tiles(false)
-                }
-            }
-        }
-        .BuildLive => {
-            let fetched = try {
-                mapdata.fetch_osm_map(s.center, s.radius_m.to_f64(), mapdata.FetchOpts.default())?
-            } catch {
-                mapdata.MapIoError.Network { msg } => { s.status_is_err = true; s.status_msg = "Map network error: $msg"; return }
-                mapdata.MapIoError.HttpStatus { msg, .. } => { s.status_is_err = true; s.status_msg = "Map HTTP error: $msg"; return }
-                mapdata.MapIoError.RateLimited { msg } => { s.status_is_err = true; s.status_msg = "Overpass busy: $msg. Retry or try Build Offline Demo."; return }
-                mapdata.MapIoError.OfflineMiss { msg } => { s.status_is_err = true; s.status_msg = "Offline miss: $msg"; return }
-                mapdata.MapIoError.NotFound { msg } => { s.status_is_err = true; s.status_msg = "Map not found: $msg"; return }
-                mapdata.MapIoError.CacheIo { msg } => { s.status_is_err = true; s.status_msg = "Cache error: $msg"; return }
-                mapdata.MapIoError.DecodeError { msg } => { s.status_is_err = true; s.status_msg = "Decode error: $msg"; return }
-                core.CoreError.MalformedJson { msg } => { s.status_is_err = true; s.status_msg = "Invalid OSM JSON: $msg"; return }
-                _ => { s.status_is_err = true; s.status_msg = "Map fetch failed. Try Build Offline Demo."; return }
-            }
-            let (osm_map, from_cache) = move fetched
-            if osm_map.is_empty() {
-                s.status_is_err = true
-                s.status_msg = "No buildings/roads found here. Zoom out or try another city."
-                return
-            }
-            let lbl = if s.title_field.value.trim().len() > 0 { s.title_field.value.clone() } else { "MAP PLAQUE" }
-            s.build_from_map(osm_map, lbl)
-            if from_cache { s.status_msg.push(" (cached)") }
-        }
-        .ExportStl => {
-            if !s.has_model {
-                s.export_msg = "Build a 3D map first."
-                return
-            }
-            let out_path = s.export_field.value.trim()
-            if out_path.len() == 0u64 {
-                s.export_msg = "Enter an output .stl filename."
-                return
-            }
-            let bytes = core.encode_binary_stl(s.mesh, "MapTo3D Studio ${s.model_name}")
-            let kb = bytes.len() / 1024u64
-            std.sys.Fs.write(out_path, bytes) catch { e => {
-                s.export_msg = "Save failed: $e"
-                return
-            } }
-            if s.swap_plan is .Some(plan) {
-                let guide_path = if out_path.ends_with(".stl") {
-                    "${out_path[0..out_path.len() - 4u64]}_swaps.txt"
-                } else {
-                    "${out_path}_swaps.txt"
-                }
-                let saved_guide = try {
-                    std.sys.Fs.write(guide_path, std.bytes.of_str(plan.format_guide()))?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if !saved_guide {
-                    s.export_msg = "Saved $out_path ($kb KB) (swap guide write failed)."
-                    return
-                }
-            }
-            s.export_msg = "Saved $out_path ($kb KB) + filament swap guide."
-        }
+priv fn studio_text_field(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    f: ui.TextField,
+    target: TextFieldId,
+    move submit_msg: StudioMsg,
+    on_edit: |move ui.FieldChange| -> StudioMsg,
+) {
+    ui.kit.field(mut v, key, label, f, .Dark, on_edit)
+    v.on_key(.Enter, ui.Mods {}, move submit_msg)
+    if target is .Search {
+        v.on_key(.Down, ui.Mods {}, .MoveSuggestion(1))
+        v.on_key(.Up, ui.Mods {}, .MoveSuggestion(-1))
+        v.on_key(.Escape, ui.Mods {}, .DismissSuggestions)
     }
+    v.on_input(|move ev| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Down { button: .Left, clicks } if clicks >= 2u32 => {
+                .Send(.FieldMultiClick { target, clicks })
+            }
+            _ => .Pass
+        }
+    })
 }
 
 priv fn dfm_row(mut v: ui.View<StudioMsg>, key: str, label: str, ok: bool, detail: str) {
@@ -548,22 +693,68 @@ priv fn dfm_row(mut v: ui.View<StudioMsg>, key: str, label: str, ok: bool, detai
     })
 }
 
+priv fn draw_suggestions(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if !s.show_suggestions || s.suggestions.len() == 0u64 { return }
+    let t = ui.Theme.dark()
+    let panel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1e2430u32, 1.0))
+        pad: ui.Insets.all(4.0)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    v.col("sugg_box", ui.Box { h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
+        for i in 0u64..s.suggestions.len() {
+            let hit = s.suggestions[i]
+            let active = s.suggestion_idx >= 0 && s.suggestion_idx.to_u64() == i
+            let row_bg = if active { t.accent.with_alpha(0.24) } else { ui.Color.clear() }
+            let row_st = v.style(ui.Style {
+                bg: .Some(row_bg)
+                hover_bg: .Some(t.accent.with_alpha(0.16))
+                pad: ui.Insets.xy(10.0, 6.0)
+                radius: 5.0
+            })
+            let title_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+            let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+            let disp = if hit.display_name.len() > 74u64 { "${hit.display_name[0..74u64]}..." } else { hit.display_name.clone() }
+            v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, align: .Center, style: row_st }, |mut v| {
+                v.on_click(.PickSuggestion(i))
+                v.text("sn", hit.short_name, title_st)
+                v.text("dn", disp, sub_st)
+            })
+        }
+    })
+}
+
 priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
     let t = ui.Theme.dark()
     let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, border: .Some(t.border) })
     v.col("map_area", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
         // Search toolbar + zoom controls.
-        v.row("search_bar", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: bar_st }, |mut v| {
+        v.row("search_bar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: bar_st }, |mut v| {
             v.col("qwrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                ui.kit.field(mut v, "q", "Search city or landmark", s.search_field.clone(), .Dark, |move c| .SearchEdit(move c))
+                studio_text_field(mut v, "q", "Search city or landmark (Enter to go)", s.search_field.clone(), .Search, move .SearchSubmit, |move c| .SearchEdit(move c))
             })
-            ui.kit.button(mut v, "go", "Search", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .RunSearch)
+            if s.search_field.value.len() > 0u64 {
+                ui.kit.button(mut v, "clr", "x", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearSearch)
+            }
+            if s.searching {
+                ui.kit.spinner(mut v, "srch_spin", 16.0, t.accent)
+            }
+            ui.kit.button(mut v, "go", "Search", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .SearchSubmit)
             ui.kit.button(mut v, "zout", "-", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ZoomOut)
             let z_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.muted) })
             v.text("zval", "z${s.zoom}", z_st)
             ui.kit.button(mut v, "zin", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ZoomIn)
+            ui.kit.button(mut v, "fit", "Fit", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .FitZoom)
+            if s.tiles_loading {
+                ui.kit.spinner(mut v, "tile_spin", 14.0, t.muted)
+            }
             ui.kit.button(mut v, "ref", "Tiles", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .RefreshTiles)
         })
+
+        // Live type-ahead autocomplete suggestions dropdown.
+        draw_suggestions(s, mut v)
 
         // Quick-jump city preset chips.
         v.row("presets", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
@@ -578,7 +769,7 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
         })
 
-        // Interactive 2D map viewport.
+        // Interactive dynamically sized 2D map viewport (1:1 pixels with pointer events).
         let frame_st = v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(0x141922u32, 1.0))
             radius: 10.0
@@ -586,9 +777,9 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             border: .Some(t.border)
             clip_children: true
         })
-        v.col("map_frame", ui.Box { w: .Fill, h: .Fill, style: frame_st, align: .Center, justify: .Center }, |mut v| {
+        v.col("map_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
             if !s.map_img.is_none() {
-                v.image("map_img", ui.Size { w: MAP_VIEW_W.to_f32(), h: MAP_VIEW_H.to_f32() }, s.map_img)
+                v.image("map_img", ui.Size { w: s.vp_w, h: s.vp_h }, s.map_img)
             } else {
                 v.text("ph", "Interactive map viewport (drag to pan, scroll to zoom)", ui.StyleId.none())
             }
@@ -599,14 +790,20 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
                 .Move => if s.map_dragging { .Send(.MapPointerMove { x: ev.x, y: ev.y }) } else { .Pass }
                 .Up { .. } => if s.map_dragging { .Send(.MapPointerUp) } else { .Pass }
                 .Cancel => if s.map_dragging { .Send(.MapPointerUp) } else { .Pass }
-                .Wheel { dy, .. } => .Send(.MapWheel(dy))
+                .Wheel { dy, precise, .. } => .Send(.MapWheel { dy, precise })
                 _ => .Pass
             }
         })
 
-        let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+        let exceeds = render.crop_exceeds_view(std.f32.round(s.vp_w).to_u64(), std.f32.round(s.vp_h).to_u64(), s.center.lat, s.zoom, s.radius_m.to_f64())
+        let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if exceeds { ui.Color.from_rgb(0xfbbf24u32, 1.0) } else { t.muted }) })
         v.row("map_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            v.text("hint", "Drag map to pan  |  Scroll to zoom  |  Orange outline = exact 3D print crop", hint_st)
+            let hint_txt = if exceeds {
+                "Crop extends past viewport! Click Fit or zoom out to preview full outline."
+            } else {
+                "Drag map to pan  |  Scroll to zoom  |  Orange outline = exact 3D print crop"
+            }
+            v.text("hint", hint_txt, hint_st)
             v.space()
             v.text("coords", "${core.fmt_fixed(s.center.lat, 4u64)}, ${core.fmt_fixed(s.center.lon, 4u64)}", hint_st)
         })
@@ -621,27 +818,40 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
     let diam_m = s.radius_m.to_f64() * 2.0
     let scale_n = std.f64.round((diam_m * 1000.0) / std.f64.max(10.0, s.size_mm.to_f64())).to_u64()
 
-    ui.kit.card_titled(mut v, "area_card", "Area & Footprint", "Real-world diameter ${core.fmt_fixed(diam_m, 0u64)} m  (1:$scale_n)", .Elevated, .Dark) { mut v =>
+    ui.kit.card_titled(mut v, "area_card", "Area & Footprint", "Diameter ${core.fmt_fixed(diam_m, 0u64)} m  (1:$scale_n)", .Elevated, .Dark) { mut v =>
         v.row("rad_h", ui.Box { h: .Hug }, |mut v| {
             v.text("l", "Map Radius", lbl_st)
             v.space()
             v.text("v", "${core.fmt_fixed(s.radius_m.to_f64(), 0u64)} m", sub_st)
         })
-        ui.kit.slider(mut v, "rad", "Radius", s.radius_m, ui.kit.SliderSpec { min: 150.0, max: 1400.0, step: 25.0, width: 300.0 }, .Dark, |val| .SetRadius(val))
+        ui.kit.slider(mut v, "rad", "Radius", s.radius_m, ui.kit.SliderSpec { min: 100.0, max: 5000.0, step: 50.0, width: 300.0 }, .Dark, |val| .SetRadius(val))
+        v.row("rad_q", ui.Box { h: .Hug, gap: 4.0 }, |mut v| {
+            ui.kit.button(mut v, "r250", "250m", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(250.0))
+            ui.kit.button(mut v, "r500", "500m", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(500.0))
+            ui.kit.button(mut v, "r1k", "1km", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(1000.0))
+            ui.kit.button(mut v, "r2k", "2km", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(2000.0))
+            ui.kit.button(mut v, "r5k", "5km", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(5000.0))
+        })
 
         v.text("sh_l", "Plaque Shape", lbl_st)
-        let shapes: [str; 3] = ["Rect", "Rounded", "Circle"]
+        let shapes: [str; 5] = ["Rect", "Round", "Circle", "Hex", "Oct"]
         ui.kit.segments(mut v, "shape", shapes, s.shape_idx, 300.0, .Dark, |i| .SetShape(i))
+
+        ui.kit.switch(mut v, "fr_on", "Raised Border Frame", s.show_frame, .ToggleFrame, .Dark)
 
         v.row("sz_h", ui.Box { h: .Hug }, |mut v| {
             v.text("l", "Plaque Size", lbl_st)
             v.space()
             v.text("v", "${core.fmt_fixed(s.size_mm.to_f64(), 0u64)} mm", sub_st)
         })
-        ui.kit.slider(mut v, "sz", "Size", s.size_mm, ui.kit.SliderSpec { min: 60.0, max: 200.0, step: 5.0, width: 300.0 }, .Dark, |val| .SetSizeMm(val))
+        ui.kit.slider(mut v, "sz", "Size", s.size_mm, ui.kit.SliderSpec { min: 60.0, max: 220.0, step: 5.0, width: 300.0 }, .Dark, |val| .SetSizeMm(val))
     }
 
     ui.kit.card_titled(mut v, "print_card", "Print & Style (DFM)", "Auto-enforces printable walls and base thickness", .Default, .Dark) { mut v =>
+        v.text("det_l", "Mesh Detail", lbl_st)
+        let details: [str; 3] = ["Fast", "Std", "Fine"]
+        ui.kit.segments(mut v, "detail", details, s.detail_idx, 300.0, .Dark, |i| .SetDetail(i))
+
         v.text("nz_l", "Nozzle Diameter (mm)", lbl_st)
         let nozzles: [str; 3] = ["0.25", "0.40", "0.60"]
         ui.kit.segments(mut v, "nozzle", nozzles, s.nozzle_idx, 300.0, .Dark, |i| .SetNozzle(i))
@@ -661,13 +871,14 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         let themes: [str; 4] = ["Carto", "Nordic", "Topo", "Mono"]
         ui.kit.segments(mut v, "theme", themes, s.theme_idx, 300.0, .Dark, |i| .SetTheme(i))
 
-        v.text("tl_l", "Embossed Title Label", lbl_st)
-        ui.kit.field(mut v, "title", "Title (e.g. SHIBUYA)", s.title_field.clone(), .Dark, |move c| .TitleEdit(move c))
+        v.text("tl_l", "Embossed Title (Rect/Round)", lbl_st)
+        studio_text_field(mut v, "title", "Title (e.g. SHIBUYA)", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
     }
 
     v.col("ctas", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
-        ui.kit.button(mut v, "build_live", "Build 3D Map (OpenStreetMap)", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, fill: true }, .Dark, .BuildLiveMap)
-        ui.kit.button(mut v, "build_demo", "Build Offline Demo City", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, .BuildDemoMap)
+        let build_lbl = if s.building { "Building 3D Map..." } else { "Build 3D Map (OpenStreetMap)" }
+        ui.kit.button(mut v, "build_live", build_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Lg, fill: true, disabled: s.building }, .Dark, .BuildLiveMap)
+        ui.kit.button(mut v, "build_demo", "Build Offline Demo City", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.building }, .Dark, .BuildDemoMap)
     })
 }
 
@@ -676,8 +887,7 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
     let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, border: .Some(t.border) })
     v.col("v3_area", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
         v.row("cam_bar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: bar_st }, |mut v| {
-            let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
-            v.text("clbl", "Camera:", lbl_st)
+            ui.kit.button(mut v, "back", "<- Map", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetTab(0u64))
             ui.kit.button(mut v, "iso", "Iso", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(0u64))
             ui.kit.button(mut v, "top", "Top", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(1u64))
             ui.kit.button(mut v, "front", "Front", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(2u64))
@@ -694,11 +904,11 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             border: .Some(t.border)
             clip_children: true
         })
-        v.col("v3_frame", ui.Box { w: .Fill, h: .Fill, style: frame_st, align: .Center, justify: .Center }, |mut v| {
+        v.col("v3_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
             if !s.view3d_img.is_none() && s.has_model {
-                v.image("v3_img", ui.Size { w: VIEW3D_FULL_W.to_f32(), h: VIEW3D_FULL_H.to_f32() }, s.view3d_img)
+                v.image("v3_img", ui.Size { w: s.vp_w, h: s.vp_h }, s.view3d_img)
             } else {
-                v.text("empty", "No 3D model built yet. Go to Select Region and build one!", ui.StyleId.none())
+                v.text("empty", "No 3D model built yet. Select a region and click Build 3D Map.", ui.StyleId.none())
             }
         })
         v.on_input(|move ev| -> ui.Reply<StudioMsg> {
@@ -710,14 +920,14 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
                 .Move => if s.v3_dragging { .Send(.View3dPointerMove { x: ev.x, y: ev.y }) } else { .Pass }
                 .Up { .. } => if s.v3_dragging { .Send(.View3dPointerUp) } else { .Pass }
                 .Cancel => if s.v3_dragging { .Send(.View3dPointerUp) } else { .Pass }
-                .Wheel { dy, .. } => .Send(.View3dWheel(dy))
+                .Wheel { dy, precise, .. } => .Send(.View3dWheel { dy, precise })
                 _ => .Pass
             }
         })
 
         let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
         v.row("v3_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            v.text("hint", "Drag to orbit  |  Shift/Right-drag to pan  |  Scroll to zoom", hint_st)
+            v.text("hint", "Drag to orbit  |  Shift/Right-drag to pan  |  Scroll to zoom  |  Cmd+1/2/3/0 views", hint_st)
             v.space()
             if s.report is .Some(r) {
                 v.text("dim", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_y().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_z().to_f64(), 1u64)} mm  (${r.tri_count} tris)", hint_st)
@@ -730,6 +940,11 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
     let t = ui.Theme.dark()
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
     let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+
+    // Show any build warnings (e.g. title omitted on hexagon/circle/frameless).
+    if s.build_warnings.len() > 0u64 {
+        ui.kit.callout(mut v, "warn_box", .Warn, "Note", s.build_warnings[0], .Dark)
+    }
 
     // DFM Verification Card.
     if s.report is .Some(r) {
@@ -769,9 +984,11 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         }
     }
 
-    // Filament Swap Schedule Card.
+    // Instant Filament Palette & Swap Schedule Card.
     if s.swap_plan is .Some(plan) {
-        ui.kit.card_titled(mut v, "swap_card", "Filament Swap Layers", "Pause slicer at these layers for multi-color", .Default, .Dark) { mut v =>
+        ui.kit.card_titled(mut v, "swap_card", "Filament Palette & Swaps", "Switch palette live or pause at layers", .Default, .Dark) { mut v =>
+            let themes: [str; 4] = ["Carto", "Nordic", "Topo", "Mono"]
+            ui.kit.segments(mut v, "theme2", themes, s.theme_idx, 300.0, .Dark, |i| .SetTheme(i))
             for i in 0u64..plan.bands.len() {
                 let b = plan.bands[i]
                 let sw_c = ui.Color.srgb(b.rgb.r, b.rgb.g, b.rgb.b, 1.0)
@@ -788,7 +1005,7 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
 
     // Export STL Card.
     ui.kit.card_titled(mut v, "exp_card", "Export 3D Printable File", "Binary STL + slicer swap guide (.txt)", .Default, .Dark) { mut v =>
-        ui.kit.field(mut v, "out_path", "Output filename.stl", s.export_field.clone(), .Dark, |move c| .ExportEdit(move c))
+        studio_text_field(mut v, "out_path", "Output filename.stl", s.export_field.clone(), .Export, move .ExportStl, |move c| .ExportEdit(move c))
         ui.kit.button(mut v, "save", "Export Binary STL", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, fill: true }, .Dark, .ExportStl)
         if s.export_msg.len() > 0u64 {
             ui.kit.callout(mut v, "exp_msg", if s.export_msg.starts_with("Saved") { .Ok } else { .Warn }, "", s.export_msg, .Dark)
@@ -802,8 +1019,14 @@ pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
     let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(14.0) })
     let hdr_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 10.0), radius: 10.0, border_w: 1.0, border: .Some(t.border) })
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }, |mut v| {
-        // Header bar with navigation tabs and live status badge.
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }, |mut v| {
+        v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, .CamPreset(0u64))
+        v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, .CamPreset(1u64))
+        v.key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, .CamPreset(2u64))
+        v.key(.Char { ch: 48u32 }, ui.Mods { cmd: true }, .CamPreset(3u64))
+        v.key(.Escape, ui.Mods {}, .DismissSuggestions)
+
+        // Header bar with navigation tabs, busy spinner, and live DFM status badge.
         v.row("topbar", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: hdr_st }, |mut v| {
             let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
             v.text("brand", "MapTo3D Studio", title_st)
@@ -811,7 +1034,12 @@ pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
             let active_tab: u64 = if s.tab is .Preview3d { 1u64 } else { 0u64 }
             ui.kit.tabs(mut v, "tabs", tabs, active_tab, .Pill, .Dark, |i| .SetTab(i))
             v.space()
-            let (badge_txt, tone): (str, ui.kit.BadgeTone) = if s.report is .Some(r) {
+            if s.building || s.searching {
+                ui.kit.spinner(mut v, "top_spin", 16.0, t.accent)
+            }
+            let (badge_txt, tone): (str, ui.kit.BadgeTone) = if s.building {
+                ("BUILDING", .Accent)
+            } else if s.report is .Some(r) {
                 if r.passed { ("DFM PASS", .Ok) } else { ("DFM WARN", .Danger) }
             } else {
                 ("READY", .Neutral)
@@ -824,14 +1052,14 @@ pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
         let st_style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(st_color) })
         v.text("status_line", s.status_msg, st_style)
 
-        // Main split workspace: interactive viewport left, scrollable controls right.
+        // Main split workspace: dynamically sized viewport left, scrollable inspector right.
         v.row("main_split", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
             if s.tab is .Preview3d {
                 draw_preview_pane(s, mut v)
             } else {
                 draw_map_pane(s, mut v)
             }
-            v.scroll("sidebar", ui.Box { w: .Fixed { pt: 344.0 }, h: .Fill, gap: 10.0 }, |mut v| {
+            v.scroll("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 10.0 }, |mut v| {
                 if s.tab is .Preview3d {
                     draw_preview_sidebar(s, mut v)
                 } else {
@@ -842,52 +1070,410 @@ pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
     })
 }
 
-/// Opens the native MapTo3D Studio desktop window and runs the event loop.
-/// Keeps `studio_draw` and `studio_on_pure` completely pure while executing typed I/O effects
-/// and GPU texture uploads cleanly between frames.
-pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.Fs, mapdata.MapHttp, mapdata.MapCache } {
-    let sh = ui.Window.open(1240.0, 800.0, "MapTo3D Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
-    if !sh.is_open() { return 2u8 }
-
-    state.host_handle = sh.host_handle()
-    let init_map_fb = render.render_map_viewport(MAP_VIEW_W, MAP_VIEW_H, state.center, state.zoom, state.radius_m.to_f64(), shape_from_idx(state.shape_idx), [])
-    state.map_img = sh.upload_image(init_map_fb.rgba.view_of(), MAP_VIEW_W, MAP_VIEW_H)
-    let init_v3_fb = render.Framebuffer.new(VIEW3D_FULL_W, VIEW3D_FULL_H)
-    init_v3_fb.clear(20u8, 24u8, 32u8, 255u8)
-    state.view3d_img = sh.upload_image(init_v3_fb.rgba.view_of(), VIEW3D_FULL_W, VIEW3D_FULL_H)
-
-    state.sync_visible_tiles(false)
-    state.flush_textures(false)
-
-    let scene = ui.Scene.new<StudioMsg>(1240.0, 800.0)
-    let ev: Vec<ui.engine.HostEvent> = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-    loop {
-        let kind = scene.step_host_with(state, mut sh, |st, mut v| studio_draw(st, mut v))
-        let _ = sh.present(mut scene, kind, scene.wants_frame())
-        if scene.quit { break }
-        let ev_slice = ev.items.slice_mut(0u64, 32u64)
-        let alive = sh.poll_inputs_with(
-            16u64,
-            mut ev_slice,
-            mut scene,
-            mut state,
-            ui.OutlineText {},
-            |st, mut v| studio_draw(st, mut v),
-            |mut st, move msg, move cmds| {
-                studio_on_pure(mut st, move msg)
-                move cmds
-            },
-        )
-        if !alive { break }
-        let had_io = !(state.pending_io is .None)
-        let had_dirty = state.map_dirty || state.view3d_dirty
-        state.process_pending_io()
-        let need_repaint = had_io || had_dirty || state.map_dirty || state.view3d_dirty
-        state.flush_textures(state.v3_dragging)
-        if need_repaint {
-            scene.invalidate()
+priv fn export_stl_sync(mut s: StudioState) needs { std.sys.Fs } {
+    if !s.has_model {
+        s.export_msg = "Build a 3D map first."
+        return
+    }
+    let out_path = s.export_field.value.trim()
+    if out_path.len() == 0u64 {
+        s.export_msg = "Enter an output .stl filename."
+        return
+    }
+    let bytes = core.encode_binary_stl(s.mesh, "MapTo3D Studio ${s.model_name}")
+    let kb = bytes.len() / 1024u64
+    std.sys.Fs.write(out_path, bytes) catch { e => {
+        s.export_msg = "Save failed: $e"
+        return
+    } }
+    if s.swap_plan is .Some(plan) {
+        let guide_path = if out_path.ends_with(".stl") {
+            "${out_path[0..out_path.len() - 4u64]}_swaps.txt"
+        } else {
+            "${out_path}_swaps.txt"
+        }
+        let saved_guide = try {
+            std.sys.Fs.write(guide_path, std.bytes.of_str(plan.format_guide()))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !saved_guide {
+            s.export_msg = "Saved $out_path ($kb KB) (swap guide write failed)."
+            return
         }
     }
+    s.export_msg = "Saved $out_path ($kb KB) + filament swap guide."
+}
+
+priv fn err_msg_map(msg: str) -> str { msg.clone() }
+
+priv fn run_job_worker(
+    rx: std.sync.Channel<JobReq>,
+    tx: std.sync.Sink<JobRes>,
+) needs { mapdata.MapHttp, mapdata.MapCache } {
+    loop {
+        let req = rx.recv() catch { _ => break }
+        match move req {
+            .Search { seq, query } => {
+                let res = try {
+                    mapdata.search_places(query, mapdata.FetchOpts { timeout_s: 12u64, ..mapdata.FetchOpts.default() })?
+                } catch {
+                    mapdata.MapIoError.Network { msg } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: "Network error: ${err_msg_map(msg)}" }); continue }
+                    mapdata.MapIoError.HttpStatus { msg, .. } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: err_msg_map(msg) }); continue }
+                    mapdata.MapIoError.RateLimited { msg } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: err_msg_map(msg) }); continue }
+                    mapdata.MapIoError.NotFound { .. } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: "No matching places found." }); continue }
+                    mapdata.MapIoError.OfflineMiss { msg } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: err_msg_map(msg) }); continue }
+                    mapdata.MapIoError.CacheIo { msg } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: err_msg_map(msg) }); continue }
+                    mapdata.MapIoError.DecodeError { msg } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: err_msg_map(msg) }); continue }
+                    core.CoreError.MalformedJson { msg } => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: err_msg_map(msg) }); continue }
+                    _ => { let _ = tx.try_send(.SearchResults { seq, query, hits: [], err: "Search failed." }); continue }
+                }
+                let _ = tx.try_send(.SearchResults { seq, query, hits: move res, err: "" })
+            }
+            .Build { seq, cfg, label, use_demo, cached_osm, osm_key } => {
+                let from_cache = false
+                let map_opt: Option<core.OsmMap> = if use_demo {
+                    .Some(core.sample_demo_map(cfg.center))
+                } else if move cached_osm is .Some(cm) {
+                    from_cache = true
+                    .Some(move cm)
+                } else {
+                    let fetched = try {
+                        mapdata.fetch_osm_map(cfg.center, cfg.radius_m, mapdata.FetchOpts.default())?
+                    } catch {
+                        mapdata.MapIoError.Network { msg } => {
+                            let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map network error: ${err_msg_map(msg)}" })
+                            continue
+                        }
+                        mapdata.MapIoError.RateLimited { msg } => {
+                            let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Overpass busy: ${err_msg_map(msg)}" })
+                            continue
+                        }
+                        _ => {
+                            let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "Map fetch failed. Try a smaller radius or Build Offline Demo." })
+                            continue
+                        }
+                    }
+                    let (om, fc) = move fetched
+                    from_cache = fc
+                    .Some(move om)
+                }
+                let .Some(osm_map) = move map_opt else { continue }
+                if osm_map.is_empty() {
+                    let _ = tx.try_send(.BuildDone { seq, label, mesh: core.Mesh.empty(), report: core.verify_mesh(core.Mesh.empty(), cfg.profile), plan: core.LayerSwapPlan { layer_height_mm: cfg.profile.layer_height_mm, total_layers: 1u16, bands: [] }, warnings: [], osm_map: core.OsmMap.empty(), osm_key, from_cache: false, err: "No buildings or roads found here. Try zooming out or another city." })
+                    continue
+                }
+                let (hf, plan, warnings) = core.build_heightfield(osm_map, cfg)
+                let _ = core.sanitize_heightfield(mut hf, cfg.profile)
+                let mesh = core.mesh_heightfield(hf)
+                let report = core.verify_mesh(mesh, cfg.profile)
+                let _ = tx.try_send(.BuildDone { seq, label, mesh: move mesh, report: move report, plan: move plan, warnings: move warnings, osm_map: move osm_map, osm_key, from_cache, err: "" })
+            }
+        }
+    }
+}
+
+priv fn run_tile_worker(
+    rx: std.sync.Channel<TileReq>,
+    tx: std.sync.Sink<TileRes>,
+) needs { mapdata.MapHttp, mapdata.MapCache } {
+    loop {
+        let req = rx.recv() catch { _ => break }
+        let opts = mapdata.FetchOpts { refresh: req.refresh, timeout_s: 8u64, ..mapdata.FetchOpts.default() }
+        for c in req.coords {
+            if rx.is_closed() { break }
+            let tile_res = try {
+                mapdata.fetch_osm_tile(mapdata.TileCoord { z: c.0, x: c.1, y: c.2 }, opts)?
+            } catch {
+                _ => continue
+            }
+            let _ = tx.try_send(TileRes {
+                tile: render.CachedMapTile { z: c.0, x: c.1, y: c.2, w: tile_res.w, h: tile_res.h, rgba: move tile_res.rgba }
+            })
+        }
+    }
+}
+
+priv fn queue_visible_tiles(mut state: StudioState, tile_tx: std.sync.Sink<TileReq>, refresh: bool) {
+    let mw = std.f32.round(state.vp_w).to_u64()
+    let mh = std.f32.round(state.vp_h).to_u64()
+    let coords = render.visible_tile_coords(mw, mh, state.center, state.zoom)
+    let missing: Vec<(u32, u32, u32)> = []
+    for c in coords {
+        if refresh || !has_ram_tile(state.ram_tiles.view_of(), c.0, c.1, c.2) {
+            missing.push(c)
+        }
+    }
+    if missing.len() > 0u64 {
+        state.tiles_loading = true
+        let _ = tile_tx.try_send(TileReq { coords: move missing, refresh })
+    }
+}
+
+/// Opens the native MapTo3D Studio desktop window with non-blocking worker threads,
+/// dynamic HiDPI viewport sizing, and live type-ahead search.
+pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, mapdata.MapHttp, mapdata.MapCache } {
+    let sh = ui.Window.open(1340.0, 860.0, "MapTo3D Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let _ = sh.set_min_size(1040.0, 680.0)
+
+    state.host_handle = sh.host_handle()
+    let px_init = sh.pixel_size()
+    let init_dpi = if px_init.w > 0u32 { std.f32.clamp(px_init.w.to_f32() / 1340.0, 1.0, 2.0) } else { 1.0 }
+    let _ = state.update_viewport_size(1340.0, 860.0, init_dpi)
+
+    let mw = std.f32.round(state.vp_w).to_u64()
+    let mh = std.f32.round(state.vp_h).to_u64()
+    let init_map_fb = render.render_map_viewport(mw, mh, state.center, state.zoom, state.radius_m.to_f64(), shape_from_idx(state.shape_idx), [])
+    state.map_img = sh.upload_image(init_map_fb.rgba.view_of(), mw, mh)
+    let init_v3_fb = render.Framebuffer.new(640u64, 480u64)
+    init_v3_fb.clear(20u8, 24u8, 32u8, 255u8)
+    state.view3d_img = sh.upload_image(init_v3_fb.rgba.view_of(), 640u64, 480u64)
+    state.map_dirty = false
+
+    let job_req_ch = std.sync.Channel.unbounded<JobReq>()
+    let job_res_ch = std.sync.Channel.unbounded<JobRes>()
+    let tile_req_ch = std.sync.Channel.unbounded<TileReq>()
+    let tile_res_ch = std.sync.Channel.unbounded<TileRes>()
+
+    let job_req_tx = job_req_ch.sink()
+    let job_res_tx = job_res_ch.sink()
+    let tile_req_tx = tile_req_ch.sink()
+    let tile_res_tx = tile_res_ch.sink()
+
+    scope {
+        let w1 = fork { run_job_worker(job_req_ch, job_res_tx) }
+        let w2 = fork { run_tile_worker(tile_req_ch, tile_res_tx) }
+
+        queue_visible_tiles(mut state, tile_req_tx, false)
+
+        let scene = ui.Scene.new<StudioMsg>(1340.0, 860.0)
+        let ev: Vec<ui.engine.HostEvent> = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        loop {
+            // Sync live logical window and HiDPI pixel backing sizes.
+            let win_w = scene.slab.v.vw
+            let win_h = scene.slab.v.vh
+            if win_w > 200.0 && win_h > 200.0 {
+                let pxs = sh.pixel_size()
+                let dpi = if pxs.w > 0u32 { std.f32.clamp(pxs.w.to_f32() / win_w, 1.0, 2.0) } else { state.dpi }
+                if state.update_viewport_size(win_w, win_h, dpi) {
+                    queue_visible_tiles(mut state, tile_req_tx, false)
+                    scene.invalidate()
+                }
+            }
+
+            let kind = scene.step_host_with(state, mut sh, |st, mut v| studio_draw(st, mut v))
+            let _ = sh.present(mut scene, kind, scene.wants_frame() || state.building || state.searching || state.tiles_loading)
+            if scene.quit { break }
+
+            let ev_slice = ev.items.slice_mut(0u64, 32u64)
+            let alive = sh.poll_inputs_with(
+                16u64,
+                mut ev_slice,
+                mut scene,
+                mut state,
+                ui.OutlineText {},
+                |st, mut v| studio_draw(st, mut v),
+                |mut st, move msg, move cmds| {
+                    studio_on_pure(mut st, move msg)
+                    move cmds
+                },
+            )
+            if !alive { break }
+
+            let need_repaint = false
+
+            // Trigger debounced type-ahead search after idle pause.
+            if state.search_debounce_pending {
+                let now_ns = std.sys.Clock.now()
+                let elapsed = if now_ns >= state.search_last_edit_ns { now_ns - state.search_last_edit_ns } else { SEARCH_DEBOUNCE_NS }
+                if elapsed >= SEARCH_DEBOUNCE_NS {
+                    state.search_debounce_pending = false
+                    let q = state.search_field.value.trim()
+                    if q.len() >= 3u64 {
+                        state.search_seq = state.search_seq + 1u64
+                        state.searching = true
+                        let _ = job_req_tx.try_send(.Search { seq: state.search_seq, query: q })
+                        need_repaint = true
+                    }
+                }
+            }
+
+            // Dispatch queued non-blocking actions to background workers.
+            let act = state.pending_io
+            state.pending_io = .None
+            match act {
+                .None => {}
+                .FetchTiles => {
+                    queue_visible_tiles(mut state, tile_req_tx, false)
+                }
+                .RefreshTiles => {
+                    state.ram_tiles.clear()
+                    queue_visible_tiles(mut state, tile_req_tx, true)
+                    state.pending_tiles_refresh = false
+                    state.status_is_err = false
+                    state.status_msg = "Refreshing map tiles..."
+                    need_repaint = true
+                }
+                .Search => {
+                    let q = state.search_field.value.trim()
+                    if q.len() > 0u64 {
+                        state.search_seq = state.search_seq + 1u64
+                        state.searching = true
+                        state.status_is_err = false
+                        state.status_msg = "Searching for '$q'..."
+                        let _ = job_req_tx.try_send(.Search { seq: state.search_seq, query: q })
+                        need_repaint = true
+                    }
+                }
+                .BuildLive => {
+                    if !state.building {
+                        state.build_seq = state.build_seq + 1u64
+                        state.building = true
+                        let cfg = state.current_config()
+                        let key = state.current_osm_key()
+                        let cached: Option<core.OsmMap> = if state.cached_osm_key == key {
+                            if state.cached_osm is .Some(m) { .Some(m.clone()) } else { .None }
+                        } else {
+                            .None
+                        }
+                        let lbl = if state.title_field.value.trim().len() > 0u64 { state.title_field.value.clone() } else { "MAP PLAQUE" }
+                        state.status_is_err = false
+                        state.status_msg = if cached is .Some(_) {
+                            "Rebuilding $lbl from cached map data..."
+                        } else {
+                            "Fetching OpenStreetMap data & building $lbl..."
+                        }
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: false, cached_osm: move cached, osm_key: key })
+                        need_repaint = true
+                    }
+                }
+                .BuildDemo => {
+                    if !state.building {
+                        state.build_seq = state.build_seq + 1u64
+                        state.building = true
+                        let cfg = state.current_config()
+                        let lbl = if state.title_field.value.trim().len() > 0u64 { state.title_field.value.clone() } else { "DEMO CITY" }
+                        state.status_is_err = false
+                        state.status_msg = "Building offline demo city..."
+                        let _ = job_req_tx.try_send(.Build { seq: state.build_seq, cfg, label: lbl, use_demo: true, cached_osm: .None, osm_key: "" })
+                        need_repaint = true
+                    }
+                }
+                .ExportStl => {
+                    export_stl_sync(mut state)
+                    need_repaint = true
+                }
+            }
+
+            // Drain completed background jobs.
+            while true {
+                match job_res_ch.try_recv() {
+                    .Ok(res) => {
+                        match move res {
+                            .SearchResults { seq, query, hits, err } => {
+                                if seq == state.search_seq {
+                                    state.searching = false
+                                    if err.len() > 0u64 {
+                                        state.suggestions.clear()
+                                        state.show_suggestions = false
+                                        state.suggestion_idx = -1
+                                        if state.search_field.value.trim() == query {
+                                            state.status_is_err = true
+                                            state.status_msg = err
+                                        }
+                                    } else {
+                                        let count = hits.len()
+                                        state.suggestions = move hits
+                                        state.show_suggestions = count > 0u64
+                                        state.suggestion_idx = if count > 0u64 { 0 } else { -1 }
+                                        state.status_is_err = false
+                                        state.status_msg = if count > 0u64 {
+                                            "$count matches for '$query' - click or press Enter"
+                                        } else {
+                                            "No places found for '$query'."
+                                        }
+                                    }
+                                    need_repaint = true
+                                }
+                            }
+                            .BuildDone { seq, label, mesh, report, plan, warnings, osm_map, osm_key, from_cache, err } => {
+                                if seq == state.build_seq {
+                                    state.building = false
+                                    if err.len() > 0u64 {
+                                        state.status_is_err = true
+                                        state.status_msg = err
+                                    } else {
+                                        let passed = report.passed
+                                        let tris = report.tri_count
+                                        if osm_key.len() > 0u64 && !osm_map.is_empty() {
+                                            state.cached_osm = .Some(move osm_map)
+                                            state.cached_osm_key = osm_key
+                                        }
+                                        state.apply_built_model(label, move mesh, move report, .Some(move plan), move warnings)
+                                        state.status_is_err = !passed
+                                        state.status_msg = if passed {
+                                            "Built $label ($tris tris) - DFM PASS, ready to print!"
+                                        } else {
+                                            "Built $label ($tris tris) - DFM warnings detected."
+                                        }
+                                        if from_cache { state.status_msg.push(" (cached)") }
+                                    }
+                                    need_repaint = true
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+
+            // Drain streamed map tiles as they arrive.
+            let got_tile = false
+            while true {
+                match tile_res_ch.try_recv() {
+                    .Ok(tr) => {
+                        if !has_ram_tile(state.ram_tiles.view_of(), tr.tile.z, tr.tile.x, tr.tile.y) {
+                            if state.ram_tiles.len() >= MAX_RAM_TILES {
+                                let kept = state.ram_tiles.slice(1u64, state.ram_tiles.len())
+                                state.ram_tiles = move kept
+                            }
+                            state.ram_tiles.push(move tr.tile)
+                            got_tile = true
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            if got_tile {
+                state.map_dirty = true
+                state.tiles_loading = false
+                need_repaint = true
+            }
+
+            let had_dirty = state.map_dirty || state.view3d_dirty
+            state.flush_textures(state.v3_dragging)
+            if need_repaint || had_dirty {
+                scene.invalidate()
+            }
+        }
+
+        // Shutdown background workers cleanly before closing channels.
+        std.sync.Channel.close(job_req_ch)
+        std.sync.Channel.close(tile_req_ch)
+        std.sync.Sink.release(move job_req_tx)
+        std.sync.Sink.release(move tile_req_tx)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+    }
+
+    std.sync.Sink.release(move job_res_tx)
+    std.sync.Sink.release(move tile_res_tx)
+    std.sync.Channel.release(move job_req_ch)
+    std.sync.Channel.release(move job_res_ch)
+    std.sync.Channel.release(move tile_req_ch)
+    std.sync.Channel.release(move tile_res_ch)
     sh.close()
     0u8
 }
