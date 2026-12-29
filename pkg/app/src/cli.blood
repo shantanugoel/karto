@@ -224,7 +224,16 @@ priv fn strip_ext(path: str) -> str {
 }
 
 priv fn resolve_studio_dirs() -> (str, str) needs { std.sys.Env, std.sys.Fs } {
-    let home = if std.sys.Env.var("HOME") is .Some(h) { h } else { "" }
+    let home = if std.sys.Env.var("HOME") is .Some(h) {
+        if h.len() > 0u64 { h } else { "" }
+    } else {
+        ""
+    }
+    if home.len() == 0u64 {
+        if std.sys.Env.var("USERPROFILE") is .Some(p) {
+            home = p
+        }
+    }
     if home.len() == 0u64 { return ("", "") }
     let dl = std.path.join(home, "Downloads")
     let def_dir = if (std.sys.Fs.exists(dl) catch { _ => false }) { dl } else { home.clone() }
@@ -421,7 +430,8 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
     if threemf_path.len() > 0u64 { threemf_path = resolve_export_path(threemf_path, home_dir, "") }
     if preview_path.len() > 0u64 { preview_path = resolve_export_path(preview_path, home_dir, "") }
 
-    provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+    let temp_dir = mapdata.default_temp_dir()
+    provide { mapdata.MapHttp.Curl(temp_dir), mapdata.MapCache.Disk(cache_dir) } {
         let center = core.GeoCoord.new(lat, lon)
         let label = if title.len() > 0u64 { title.clone() } else if place.len() > 0u64 { place.clone() } else { "MAP PLAQUE" }
         let map = if use_demo {
@@ -720,12 +730,13 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
 
 pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
     let cache_dir = mapdata.default_cache_dir()
+    let temp_dir = mapdata.default_temp_dir()
     let (home_dir, export_dir) = resolve_studio_dirs()
     if args.len() == 0u64 {
         let st = StudioState.new_default(cache_dir)
         st.home_dir = home_dir
         st.export_dir = export_dir
-        provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+        provide { mapdata.MapHttp.Curl(temp_dir), mapdata.MapCache.Disk(cache_dir) } {
             return run_studio(mut st)
         }
     }
@@ -738,7 +749,7 @@ pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         let st = StudioState.new_default(cache_dir)
         st.home_dir = home_dir
         st.export_dir = export_dir
-        provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+        provide { mapdata.MapHttp.Curl(temp_dir), mapdata.MapCache.Disk(cache_dir) } {
             run_studio(mut st)
         }
     } else if cmd == "generate" {
@@ -766,7 +777,7 @@ pub fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         st.home_dir = home_dir
         st.export_dir = export_dir
         st.apply_built_model(path, .None, move mesh, move report, .None, [])
-        provide { mapdata.MapHttp.Curl, mapdata.MapCache.Disk(cache_dir) } {
+        provide { mapdata.MapHttp.Curl(temp_dir), mapdata.MapCache.Disk(cache_dir) } {
             run_studio(mut st)
         }
     } else {

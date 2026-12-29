@@ -1,0 +1,278 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build-macos:
+    name: Build macOS (arm64, unsigned DMG)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build
+        run: |
+          blood --version
+          blood check
+          blood test
+          mkdir -p dist
+          blood build app.main --release -o dist/karto
+
+      - name: Smoke test CLI
+        run: |
+          ./dist/karto --help
+          ./dist/karto generate --demo --title "DEMO CITY" --out /tmp/smoke.stl
+          ./dist/karto inspect /tmp/smoke.stl
+
+      - name: Package unsigned Karto.app and DMG
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          APP="dmg_stage/Karto.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp dist/karto "$APP/Contents/MacOS/Karto"
+          chmod +x "$APP/Contents/MacOS/Karto"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>Karto</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.shantanugoel.karto</string>
+            <key>CFBundleName</key>
+            <string>Karto</string>
+            <key>CFBundleDisplayName</key>
+            <string>Karto</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>14.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          # Ad-hoc signature so Apple Silicon executes the unsigned bundle cleanly.
+          codesign --force --deep --sign - "$APP"
+          ln -s /Applications dmg_stage/Applications
+          mkdir -p out
+          hdiutil create -volname "Karto" -srcfolder dmg_stage -ov -format UDZO "out/Karto-${RELEASE_TAG}-macos-arm64.dmg"
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: karto-macos-arm64
+          path: out/*.dmg
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64, tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 19 and desktop dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            unzip curl ca-certificates
+
+      - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
+        run: |
+          mkdir -p "$HOME/.local/wgpu-native"
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d "$HOME/.local/wgpu-native"
+          rm /tmp/wgpu.zip
+          cat > "$PWD/wgpu-clang" <<'EOF'
+          #!/bin/sh
+          prefix="$HOME/.local/wgpu-native"
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$prefix/lib" "$@"
+          EOF
+          chmod +x "$PWD/wgpu-clang"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build
+        env:
+          BLOOD_CC: ${{ github.workspace }}/wgpu-clang
+        run: |
+          blood --version
+          blood check
+          blood test
+          mkdir -p dist
+          blood build app.main --release -o dist/karto
+
+      - name: Smoke test CLI
+        run: |
+          ./dist/karto --help
+          ./dist/karto generate --demo --title "DEMO CITY" --out /tmp/smoke.stl
+          ./dist/karto inspect /tmp/smoke.stl
+
+      - name: Package tar.gz
+        run: |
+          STAGE="pkg_stage/karto-${RELEASE_TAG}-linux-x86_64"
+          mkdir -p "$STAGE" out
+          cp dist/karto "$STAGE/karto"
+          cp "$HOME/.local/wgpu-native/lib/libwgpu_native.so" "$STAGE/libwgpu_native.so"
+          cp README.md "$STAGE/README.md"
+          chmod +x "$STAGE/karto"
+          tar -C pkg_stage -czf "out/karto-${RELEASE_TAG}-linux-x86_64.tar.gz" "karto-${RELEASE_TAG}-linux-x86_64"
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: karto-linux-x86_64
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64, unsigned zip)
+    runs-on: windows-latest
+    steps:
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Clang and lld-link are on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            $candidates = @(
+              "C:\Program Files\LLVM\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path "$dir\clang.exe") {
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          where.exe clang.exe
+          where.exe lld-link.exe
+          clang.exe --version
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $script = "$env:RUNNER_TEMP\install-blood.ps1"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          $root = "$env:RUNNER_TEMP\blood"
+          pwsh -File $script -Version $env:BLOOD_VERSION -InstallRoot $root -NoPathUpdate -SkipDoctor
+          Add-Content -Path $env:GITHUB_PATH -Value "$root\bin"
+
+      - name: Check, test, and build
+        shell: pwsh
+        run: |
+          blood --version
+          blood check
+          blood test
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood build app.main --release -o dist\karto.exe
+
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          .\dist\karto.exe --help
+          .\dist\karto.exe generate --demo --title "DEMO CITY" --out "$env:RUNNER_TEMP\smoke.stl"
+          .\dist\karto.exe inspect "$env:RUNNER_TEMP\smoke.stl"
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $stage = "pkg_stage\karto-$env:RELEASE_TAG-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage, out | Out-Null
+          Copy-Item dist\karto.exe "$stage\karto.exe"
+          Copy-Item README.md "$stage\README.md"
+          Compress-Archive -Path $stage -DestinationPath "out\karto-$env:RELEASE_TAG-windows-x86_64.zip" -Force
+          Get-ChildItem out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: karto-windows-x86_64
+          path: out/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-macos, build-linux, build-windows]
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release ${{ env.RELEASE_TAG }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > release-notes.md <<'NOTES'
+          Unsigned prebuilt binaries for Karto (macOS arm64, Linux x86_64, Windows x86_64).
+
+          ### Downloads
+          - **macOS (Apple Silicon):** `Karto-TAG-macos-arm64.dmg` (unsigned, ad-hoc signed). After dragging to Applications, run `xattr -dr com.apple.quarantine /Applications/Karto.app` or Right-click -> Open on first launch.
+          - **Linux (x86_64):** `karto-TAG-linux-x86_64.tar.gz` (includes `libwgpu_native.so` beside the `karto` binary). GUI mode requires a Vulkan driver and system Wayland/X11/FreeType/HarfBuzz/Fontconfig libraries.
+          - **Windows (x86_64):** `karto-TAG-windows-x86_64.zip` (unsigned, experimental). If SmartScreen warns, choose More info -> Run anyway.
+          - **Checksums:** `SHA256SUMS.txt`
+          NOTES
+          sed -i "s/TAG/${RELEASE_TAG}/g" release-notes.md
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --title "Karto ${RELEASE_TAG}" --notes-file release-notes.md
+          fi

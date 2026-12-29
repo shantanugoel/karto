@@ -65,7 +65,8 @@ pub fn hash_key_hex(s: str) -> str {
     out
 }
 
-/// Resolves default disk cache directory (`$XDG_CACHE_HOME/mapto3d` or `$HOME/.cache/mapto3d`).
+/// Resolves default disk cache directory (`$XDG_CACHE_HOME/karto`, `%LOCALAPPDATA%/karto`,
+/// `$HOME/.cache/mapto3d`, or `%USERPROFILE%/.cache/mapto3d`).
 pub fn default_cache_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
         if xdg.len() > 0 { return std.path.join(xdg, "mapto3d") }
@@ -73,7 +74,26 @@ pub fn default_cache_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("HOME") is .Some(home) {
         if home.len() > 0 { return std.path.join(home, ".cache/mapto3d") }
     }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        if local_app.len() > 0 { return std.path.join(local_app, "karto") }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(prof) {
+        if prof.len() > 0 { return std.path.join(prof, ".cache/mapto3d") }
+    }
     ".mapto3d-cache"
+}
+
+pub fn default_temp_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(d) {
+        if d.len() > 0 { return d }
+    }
+    if std.sys.Env.var("TEMP") is .Some(d) {
+        if d.len() > 0 { return d }
+    }
+    if std.sys.Env.var("TMP") is .Some(d) {
+        if d.len() > 0 { return d }
+    }
+    "/tmp"
 }
 
 priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
@@ -122,10 +142,10 @@ priv fn cleanup_file(path: str) needs { std.sys.Fs } {
 
 /// Live `MapHttp` implementation using system `curl` with argv (no shell), `--compressed`, and temp files.
 /// Temp files preserve raw binary bodies (such as PNG map tiles) and handle arbitrarily large Overpass queries.
-pub layer MapHttp.Curl: MapHttp needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer MapHttp.Curl(temp_dir: str): MapHttp needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn get_bytes(url: str, user_agent: str, timeout_s: u64) -> HttpResponse fails { MapIoError } {
         let ts = std.sys.Clock.now()
-        let out_path = "/tmp/mapto3d_get_${ts}_${hash_key_hex(url)}.bin"
+        let out_path = std.path.join(temp_dir, "mapto3d_get_${ts}_${hash_key_hex(url)}.bin")
         defer cleanup_file(out_path)
         let args: Vec<str> = [
             "-sS",
@@ -147,8 +167,8 @@ pub layer MapHttp.Curl: MapHttp needs { std.sys.Fs, std.sys.Process, std.sys.Clo
     fn post_form_bytes(url: str, body: str, user_agent: str, timeout_s: u64) -> HttpResponse fails { MapIoError } {
         let ts = std.sys.Clock.now()
         let tag = hash_key_hex(body)
-        let req_path = "/tmp/mapto3d_req_${ts}_${tag}.txt"
-        let out_path = "/tmp/mapto3d_post_${ts}_${tag}.bin"
+        let req_path = std.path.join(temp_dir, "mapto3d_req_${ts}_${tag}.txt")
+        let out_path = std.path.join(temp_dir, "mapto3d_post_${ts}_${tag}.bin")
         std.sys.Fs.write(req_path, std.bytes.of_str(body)) catch { e =>
             fail MapIoError.Network { msg: "could not write curl request body: $e" }
         }

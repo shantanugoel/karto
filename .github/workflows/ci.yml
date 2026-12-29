@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+
+jobs:
+  macos:
+    name: macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build app.main --release -o dist/karto
+
+      - name: Smoke test CLI
+        run: |
+          ./dist/karto --help
+          ./dist/karto generate --demo --title "DEMO CITY" --out /tmp/smoke.stl
+          ./dist/karto inspect /tmp/smoke.stl
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 19 and desktop dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            unzip curl ca-certificates
+
+      - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
+        run: |
+          mkdir -p "$HOME/.local/wgpu-native"
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d "$HOME/.local/wgpu-native"
+          rm /tmp/wgpu.zip
+          cat > "$PWD/wgpu-clang" <<'EOF'
+          #!/bin/sh
+          prefix="$HOME/.local/wgpu-native"
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$prefix/lib" "$@"
+          EOF
+          chmod +x "$PWD/wgpu-clang"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build
+        env:
+          BLOOD_CC: ${{ github.workspace }}/wgpu-clang
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build app.main --release -o dist/karto
+
+      - name: Smoke test CLI
+        run: |
+          ./dist/karto --help
+          ./dist/karto generate --demo --title "DEMO CITY" --out /tmp/smoke.stl
+          ./dist/karto inspect /tmp/smoke.stl
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Clang and lld-link are on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            $candidates = @(
+              "C:\Program Files\LLVM\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path "$dir\clang.exe") {
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          where.exe clang.exe
+          where.exe lld-link.exe
+          clang.exe --version
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $script = "$env:RUNNER_TEMP\install-blood.ps1"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          $root = "$env:RUNNER_TEMP\blood"
+          pwsh -File $script -Version $env:BLOOD_VERSION -InstallRoot $root -NoPathUpdate -SkipDoctor
+          Add-Content -Path $env:GITHUB_PATH -Value "$root\bin"
+
+      - name: Check, test, and build
+        shell: pwsh
+        run: |
+          blood --version
+          blood check
+          blood test
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood build app.main --release -o dist\karto.exe
+
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          .\dist\karto.exe --help
+          .\dist\karto.exe generate --demo --title "DEMO CITY" --out "$env:RUNNER_TEMP\smoke.stl"
+          .\dist\karto.exe inspect "$env:RUNNER_TEMP\smoke.stl"
