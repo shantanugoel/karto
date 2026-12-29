@@ -1,0 +1,691 @@
+namespace app
+
+// Neutral carbon monochrome surface ladder (Apple Maps + Linear + Pixelmator Pro).
+pub const UI_BG: u32 = 0x0d0d0fu32
+pub const UI_PANEL: u32 = 0x141417u32
+pub const UI_WELL: u32 = 0x0f0f12u32
+pub const UI_LIFT: u32 = 0x1e1e23u32
+pub const UI_LIFT_HOVER: u32 = 0x28282fu32
+pub const UI_ACTIVE: u32 = 0x2a2a32u32
+pub const UI_TEXT: u32 = 0xf5f5f7u32
+pub const UI_TEXT_SUB: u32 = 0xb4b4bcu32
+pub const UI_MUTED: u32 = 0x7a7a84u32
+pub const UI_MICRO: u32 = 0x5c5c66u32
+pub const UI_CTA_BG: u32 = 0xf4f4f6u32
+pub const UI_CTA_INK: u32 = 0x0b0b0du32
+
+// Restrained semantic accents (dots, warnings, and Z-cut slider only).
+pub const UI_OK: u32 = 0x34d399u32
+pub const UI_WARN: u32 = 0xfbbf24u32
+pub const UI_ERR: u32 = 0xf87171u32
+pub const UI_SLICE: u32 = 0x60a5fau32
+
+@derive(Copy, Eq, Show)
+pub enum UiBtnKind {
+    Secondary
+    Active
+    Ghost
+}
+
+@derive(Copy, Eq, Show)
+pub enum UiTone {
+    Ok
+    Warn
+    Danger
+    Sky
+    Neutral
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShapeIconKind {
+    Rect
+    Rounded
+    Circle
+    Hexagon
+    Octagon
+    Fill
+    Region
+    Draw
+}
+
+priv fn c_rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+priv fn c_rgba(hex: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, a)
+}
+
+priv fn hairline() -> ui.Color {
+    ui.Color.from_rgb(0xffffffu32, 0.065)
+}
+
+priv fn tone_color(tone: UiTone) -> ui.Color {
+    match tone {
+        .Ok => c_rgb(UI_OK)
+        .Warn => c_rgb(UI_WARN)
+        .Danger => c_rgb(UI_ERR)
+        .Sky => c_rgb(UI_SLICE)
+        .Neutral => c_rgb(UI_MUTED)
+    }
+}
+
+/// Bare minimalist monochrome vector contour mark (no enclosing box or badge).
+pub fn draw_brand_mark(mut v: ui.View<StudioMsg>) {
+    v.canvas("brand_mark", ui.Size { w: 20.0, h: 20.0 }, |mut c, _t| {
+        let outer = ui.canvas.StrokeStyle { width: 1.15, ink: c_rgba(0xd4d4d8u32, 0.85), ..ui.canvas.StrokeStyle {} }
+        let inner = ui.canvas.StrokeStyle { width: 1.15, ink: c_rgba(0x71717au32, 0.90), ..ui.canvas.StrokeStyle {} }
+        c.quad_bezier(ui.canvas.Pt.new(2.0, 13.5), ui.canvas.Pt.new(4.2, 3.2), ui.canvas.Pt.new(12.2, 3.8), outer)
+        c.quad_bezier(ui.canvas.Pt.new(12.2, 3.8), ui.canvas.Pt.new(18.5, 4.4), ui.canvas.Pt.new(17.8, 13.8), outer)
+        c.quad_bezier(ui.canvas.Pt.new(17.8, 13.8), ui.canvas.Pt.new(10.8, 18.0), ui.canvas.Pt.new(2.0, 13.5), outer)
+        c.quad_bezier(ui.canvas.Pt.new(5.8, 12.2), ui.canvas.Pt.new(7.4, 6.8), ui.canvas.Pt.new(11.8, 7.4), inner)
+        c.quad_bezier(ui.canvas.Pt.new(11.8, 7.4), ui.canvas.Pt.new(15.2, 8.0), ui.canvas.Pt.new(14.5, 12.6), inner)
+        c.quad_bezier(ui.canvas.Pt.new(14.5, 12.6), ui.canvas.Pt.new(10.0, 14.8), ui.canvas.Pt.new(5.8, 12.2), inner)
+    })
+}
+
+/// 1pt horizontal hairline divider separating seamless inspector sections.
+pub fn ui_divider(mut v: ui.View<StudioMsg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(hairline()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// Quiet uppercase micro-heading with optional right-aligned tabular metadata.
+pub fn ui_section_header(mut v: ui.View<StudioMsg>, key: str, label: str, meta: str) {
+    let h_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+        color: .Some(c_rgb(UI_MICRO))
+    })
+    let m_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_TABULAR_MONO)
+        color: .Some(c_rgb(UI_MUTED))
+    })
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 6.0 }, |mut v| {
+        v.text("lbl", label, h_st)
+        v.space()
+        if meta.len() > 0u64 {
+            v.text("meta", meta, m_st)
+        }
+    })
+}
+
+/// Subtle 6px dot + crisp text status indicator (replaces loud bordered badges).
+pub fn ui_status_dot(mut v: ui.View<StudioMsg>, key: str, label: str, tone: UiTone) {
+    let tc = tone_color(tone)
+    let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(tc) })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
+        color: .Some(if tone is .Neutral { c_rgb(UI_MUTED) } else { c_rgb(UI_TEXT_SUB) })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.5 }, |mut v| {
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+        v.text("lbl", label, txt_st)
+    })
+}
+
+/// Floating frosted-glass HUD container hovering cleanly over full-bleed map/3D viewports.
+pub fn ui_floating_pill(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    pad_x: f32,
+    pad_y: f32,
+    body: |mut ui.View<StudioMsg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        radius: 11.0
+        corners: .Squircle
+        bg: .Some(c_rgba(0x101014u32, 0.88))
+        border_w: 1.0
+        border: .Some(c_rgba(0xffffffu32, 0.11))
+        pad: ui.Insets.xy(pad_x, pad_y)
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.40
+        overlay: true
+        blocks_input: false
+        frost: 0.65
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: st }, body)
+}
+
+/// Alabaster white primary action button with dark carbon ink (no gradients or neon).
+pub fn ui_cta(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    disabled: bool,
+    fill: bool,
+    move msg: StudioMsg,
+) {
+    let w: ui.Sizing = if fill { .Fill } else { .Hug }
+    let font = ui.Font.aligned(12.2, ui.FACE_SEMIBOLD, .Center)
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            radius: 9.0
+            corners: .Squircle
+            bg: .Some(c_rgba(UI_CTA_BG, 0.30))
+            pad: ui.Insets.xy(14.0, 6.0)
+        })
+        let l_st = v.style(ui.Style { font, color: .Some(c_rgba(UI_CTA_INK, 0.55)) })
+        v.row(key, ui.Box { w, h: .Fixed { pt: 35.0 }, style: st, align: .Center, justify: .Center }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            v.text_box("lbl", label, w, .Hug, l_st)
+        })
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        radius: 9.0
+        corners: .Squircle
+        bg: .Some(c_rgb(UI_CTA_BG))
+        hover_bg: .Some(c_rgb(0xffffffu32))
+        pressed_bg: .Some(c_rgb(0xd4d4d8u32))
+        color: .Some(c_rgb(UI_CTA_INK))
+        pad: ui.Insets.xy(14.0, 6.0)
+        focus_for: id
+    })
+    v.button_box(key, label, w, .Fixed { pt: 35.0 }, st, move msg)
+}
+
+/// Borderless quiet push button (Secondary, Active, or Ghost).
+pub fn ui_btn(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    kind: UiBtnKind,
+    compact: bool,
+    disabled: bool,
+    fill: bool,
+    move msg: StudioMsg,
+) {
+    let w: ui.Sizing = if fill { .Fill } else { .Hug }
+    let h: f32 = if compact { 24.0 } else { 35.0 }
+    let px: f32 = if compact { 8.0 } else { 14.0 }
+    let py: f32 = if compact { 2.0 } else { 6.0 }
+    let pt: f32 = if compact { 11.0 } else { 12.2 }
+    let rad: f32 = if compact { 6.5 } else { 9.0 }
+    let font = ui.Font.aligned(pt, if kind is .Active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+
+    let (bg, hbg, pbg, fg): (ui.Color, ui.Color, ui.Color, ui.Color) = match kind {
+        .Active => (c_rgb(UI_ACTIVE), c_rgb(0x34343du32), c_rgb(0x3d3d47u32), c_rgb(UI_TEXT))
+        .Secondary => (c_rgb(UI_LIFT), c_rgb(UI_LIFT_HOVER), c_rgb(UI_ACTIVE), c_rgb(UI_TEXT_SUB))
+        .Ghost => (ui.Color.clear(), c_rgba(0xffffffu32, 0.07), c_rgba(0xffffffu32, 0.12), c_rgb(UI_MUTED))
+    }
+
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            radius: rad
+            corners: .Squircle
+            bg: .Some(bg.with_alpha(0.45))
+            pad: ui.Insets.xy(px, py)
+            opacity: 0.45
+        })
+        let l_st = v.style(ui.Style { font, color: .Some(fg) })
+        v.row(key, ui.Box { w, h: .Fixed { pt: h }, style: st, align: .Center, justify: .Center }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            v.text_box("lbl", label, w, .Hug, l_st)
+        })
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        radius: rad
+        corners: .Squircle
+        bg: .Some(bg)
+        hover_bg: .Some(hbg)
+        pressed_bg: .Some(pbg)
+        color: .Some(fg)
+        hover_color: .Some(c_rgb(UI_TEXT))
+        pad: ui.Insets.xy(px, py)
+        focus_for: id
+    })
+    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+/// High-contrast borderless button sized for floating frosted HUD pills over busy maps.
+pub fn ui_hud_btn(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: StudioMsg,
+) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+        radius: 7.0
+        corners: .Squircle
+        bg: .Some(if active { c_rgba(0xffffffu32, 0.16) } else { ui.Color.clear() })
+        hover_bg: .Some(if active { c_rgba(0xffffffu32, 0.22) } else { c_rgba(0xffffffu32, 0.10) })
+        pressed_bg: .Some(c_rgba(0xffffffu32, 0.24))
+        color: .Some(if active { c_rgb(UI_TEXT) } else { c_rgb(0xc8c8d2u32) })
+        hover_color: .Some(c_rgb(UI_TEXT))
+        pad: ui.Insets.xy(8.5, 2.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, st, move msg)
+}
+
+/// Borderless recessed segmented control with quiet graphite active pill.
+pub fn ui_segments(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    labels: [str],
+    choice: u64,
+    width: f32,
+    pick: |u64| -> StudioMsg,
+) {
+    let n = labels.len()
+    if n == 0u64 { return }
+    let track_st = v.style(ui.Style {
+        radius: 8.0
+        corners: .Squircle
+        bg: .Some(c_rgb(UI_WELL))
+        pad: ui.Insets.all(2.0)
+    })
+    let item_w = (width - 4.0) / n.to_f32()
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 27.0 }, style: track_st, align: .Center, gap: 0.0 }, |mut v| {
+        for i in 0u64..n {
+            let active = i == choice
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(10.8, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                radius: 6.0
+                corners: .Squircle
+                bg: .Some(if active { c_rgb(UI_ACTIVE) } else { ui.Color.clear() })
+                hover_bg: .Some(if active { c_rgb(UI_ACTIVE) } else { c_rgba(0xffffffu32, 0.05) })
+                pressed_bg: .Some(c_rgb(0x34343du32))
+                color: .Some(if active { c_rgb(UI_TEXT) } else { c_rgb(UI_MUTED) })
+                hover_color: .Some(c_rgb(UI_TEXT))
+                pad: ui.Insets.xy(2.0, 2.0)
+            })
+            v.row_ix(i, ui.Box { w: .Fixed { pt: item_w }, h: .Fill }, |mut v| {
+                v.button_box("seg", labels[i], .Fill, .Fill, st, pick(i))
+            })
+        }
+    })
+}
+
+/// Clean borderless floating HUD tab switcher (used centered over Map and 3D canvas).
+pub fn ui_hud_tabs(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    labels: [str],
+    active_idx: u64,
+    pick: |u64| -> StudioMsg,
+) {
+    ui_floating_pill(mut v, key, 3.0, 3.0, |mut v| {
+        for i in 0u64..labels.len() {
+            let active = i == active_idx
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(11.4, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                radius: 8.0
+                corners: .Squircle
+                bg: .Some(if active { c_rgba(0xffffffu32, 0.16) } else { ui.Color.clear() })
+                hover_bg: .Some(if active { c_rgba(0xffffffu32, 0.22) } else { c_rgba(0xffffffu32, 0.09) })
+                color: .Some(if active { c_rgb(UI_TEXT) } else { c_rgb(0xc8c8d2u32) })
+                hover_color: .Some(c_rgb(UI_TEXT))
+                pad: ui.Insets.xy(12.0, 4.0)
+            })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                v.button_box("tab", labels[i], .Hug, .Fixed { pt: 25.0 }, st, pick(i))
+            })
+        }
+    })
+}
+
+/// Borderless inline typographic toggle (no LED dot, no outline noise).
+pub fn ui_toggle_pill(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: StudioMsg,
+) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(10.8, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+        radius: 6.5
+        corners: .Squircle
+        bg: .Some(if active { c_rgb(UI_ACTIVE) } else { c_rgba(0xffffffu32, 0.03) })
+        hover_bg: .Some(if active { c_rgb(0x34343du32) } else { c_rgba(0xffffffu32, 0.08) })
+        pressed_bg: .Some(c_rgb(0x3c3c46u32))
+        color: .Some(if active { c_rgb(UI_TEXT) } else { c_rgb(UI_MUTED) })
+        hover_color: .Some(c_rgb(UI_TEXT))
+        pad: ui.Insets.xy(8.5, 4.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 25.0 }, st, move msg)
+}
+
+priv fn draw_shape_icon(mut v: ui.View<StudioMsg>, kind: ShapeIconKind, ink: ui.Color) {
+    v.canvas("ico", ui.Size { w: 18.0, h: 15.0 }, |mut c, _t| {
+        let st = ui.canvas.StrokeStyle { width: 1.25, ink, ..ui.canvas.StrokeStyle {} }
+        let soft = ui.canvas.StrokeStyle { width: 0.9, ink: ink.with_alpha(0.42), ..ui.canvas.StrokeStyle {} }
+        match kind {
+            .Rect => {
+                c.line(ui.canvas.Pt.new(2.5, 2.0), ui.canvas.Pt.new(15.5, 2.0), st)
+                c.line(ui.canvas.Pt.new(15.5, 2.0), ui.canvas.Pt.new(15.5, 13.0), st)
+                c.line(ui.canvas.Pt.new(15.5, 13.0), ui.canvas.Pt.new(2.5, 13.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 13.0), ui.canvas.Pt.new(2.5, 2.0), st)
+            }
+            .Rounded => {
+                c.line(ui.canvas.Pt.new(5.5, 2.0), ui.canvas.Pt.new(12.5, 2.0), st)
+                c.quad_bezier(ui.canvas.Pt.new(12.5, 2.0), ui.canvas.Pt.new(15.5, 2.0), ui.canvas.Pt.new(15.5, 5.0), st)
+                c.line(ui.canvas.Pt.new(15.5, 5.0), ui.canvas.Pt.new(15.5, 10.0), st)
+                c.quad_bezier(ui.canvas.Pt.new(15.5, 10.0), ui.canvas.Pt.new(15.5, 13.0), ui.canvas.Pt.new(12.5, 13.0), st)
+                c.line(ui.canvas.Pt.new(12.5, 13.0), ui.canvas.Pt.new(5.5, 13.0), st)
+                c.quad_bezier(ui.canvas.Pt.new(5.5, 13.0), ui.canvas.Pt.new(2.5, 13.0), ui.canvas.Pt.new(2.5, 10.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 10.0), ui.canvas.Pt.new(2.5, 5.0), st)
+                c.quad_bezier(ui.canvas.Pt.new(2.5, 5.0), ui.canvas.Pt.new(2.5, 2.0), ui.canvas.Pt.new(5.5, 2.0), st)
+            }
+            .Circle => {
+                c.arc(ui.canvas.Pt.new(9.0, 7.5), 5.4, 0.0, 6.283185, st)
+            }
+            .Hexagon => {
+                c.line(ui.canvas.Pt.new(6.0, 1.8), ui.canvas.Pt.new(12.0, 1.8), st)
+                c.line(ui.canvas.Pt.new(12.0, 1.8), ui.canvas.Pt.new(15.2, 7.5), st)
+                c.line(ui.canvas.Pt.new(15.2, 7.5), ui.canvas.Pt.new(12.0, 13.2), st)
+                c.line(ui.canvas.Pt.new(12.0, 13.2), ui.canvas.Pt.new(6.0, 13.2), st)
+                c.line(ui.canvas.Pt.new(6.0, 13.2), ui.canvas.Pt.new(2.8, 7.5), st)
+                c.line(ui.canvas.Pt.new(2.8, 7.5), ui.canvas.Pt.new(6.0, 1.8), st)
+            }
+            .Octagon => {
+                c.line(ui.canvas.Pt.new(6.2, 1.8), ui.canvas.Pt.new(11.8, 1.8), st)
+                c.line(ui.canvas.Pt.new(11.8, 1.8), ui.canvas.Pt.new(15.0, 4.9), st)
+                c.line(ui.canvas.Pt.new(15.0, 4.9), ui.canvas.Pt.new(15.0, 10.1), st)
+                c.line(ui.canvas.Pt.new(15.0, 10.1), ui.canvas.Pt.new(11.8, 13.2), st)
+                c.line(ui.canvas.Pt.new(11.8, 13.2), ui.canvas.Pt.new(6.2, 13.2), st)
+                c.line(ui.canvas.Pt.new(6.2, 13.2), ui.canvas.Pt.new(3.0, 10.1), st)
+                c.line(ui.canvas.Pt.new(3.0, 10.1), ui.canvas.Pt.new(3.0, 4.9), st)
+                c.line(ui.canvas.Pt.new(3.0, 4.9), ui.canvas.Pt.new(6.2, 1.8), st)
+            }
+            .Fill => {
+                c.line(ui.canvas.Pt.new(2.5, 2.0), ui.canvas.Pt.new(15.5, 2.0), st)
+                c.line(ui.canvas.Pt.new(15.5, 2.0), ui.canvas.Pt.new(15.5, 13.0), st)
+                c.line(ui.canvas.Pt.new(15.5, 13.0), ui.canvas.Pt.new(2.5, 13.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 13.0), ui.canvas.Pt.new(2.5, 2.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 7.5), ui.canvas.Pt.new(15.5, 7.5), soft)
+                c.line(ui.canvas.Pt.new(9.0, 2.0), ui.canvas.Pt.new(9.0, 13.0), soft)
+            }
+            .Region => {
+                c.line(ui.canvas.Pt.new(3.0, 8.5), ui.canvas.Pt.new(5.5, 3.3), st)
+                c.line(ui.canvas.Pt.new(5.5, 3.3), ui.canvas.Pt.new(11.8, 2.2), st)
+                c.line(ui.canvas.Pt.new(11.8, 2.2), ui.canvas.Pt.new(15.2, 6.8), st)
+                c.line(ui.canvas.Pt.new(15.2, 6.8), ui.canvas.Pt.new(12.2, 12.6), st)
+                c.line(ui.canvas.Pt.new(12.2, 12.6), ui.canvas.Pt.new(6.0, 12.0), st)
+                c.line(ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(3.0, 8.5), st)
+            }
+            .Draw => {
+                c.line(ui.canvas.Pt.new(3.5, 12.2), ui.canvas.Pt.new(12.5, 3.2), st)
+                c.line(ui.canvas.Pt.new(12.5, 3.2), ui.canvas.Pt.new(14.6, 5.3), st)
+                c.line(ui.canvas.Pt.new(14.6, 5.3), ui.canvas.Pt.new(5.6, 13.2), st)
+                c.line(ui.canvas.Pt.new(3.5, 12.2), ui.canvas.Pt.new(5.6, 13.2), st)
+                c.arc(ui.canvas.Pt.new(13.8, 3.8), 1.3, 0.0, 6.283185, soft)
+            }
+        }
+    })
+}
+
+/// Borderless minimal shape selector row: lift + crisp subtle ring ONLY on selected tile.
+pub fn ui_shape_row(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    labels: [str],
+    icons: [ShapeIconKind],
+    choice: u64,
+    offset_idx: u64,
+    pick: |u64| -> StudioMsg,
+) {
+    v.row(key, ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+        for i in 0u64..labels.len() {
+            let real_idx = offset_idx + i
+            let active = real_idx == choice
+            let st = v.style(ui.Style {
+                radius: 8.0
+                corners: .Squircle
+                bg: .Some(if active { c_rgb(UI_ACTIVE) } else { ui.Color.clear() })
+                hover_bg: .Some(if active { c_rgb(UI_ACTIVE) } else { c_rgba(0xffffffu32, 0.05) })
+                pressed_bg: .Some(c_rgb(0x34343du32))
+                border_w: if active { 1.0 } else { 0.0 }
+                border: .Some(c_rgba(0xffffffu32, 0.16))
+                pad: ui.Insets.xy(2.0, 5.0)
+            })
+            let ink = if active { c_rgb(UI_TEXT) } else { c_rgb(UI_MUTED) }
+            let l_st = v.style(ui.Style {
+                font: ui.Font.aligned(9.6, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                color: .Some(if active { c_rgb(UI_TEXT) } else { c_rgb(UI_MUTED) })
+            })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 2.5, style: st }, |mut v| {
+                v.on_click(pick(real_idx))
+                draw_shape_icon(mut v, icons[i], ink)
+                v.text("lbl", labels[i], l_st)
+            })
+        }
+    })
+}
+
+priv fn palette_tile(mut v: ui.View<StudioMsg>, idx: u64, name: str, active: bool) {
+    let (c_w, c_l, _, _, c_b, c_f) = theme_from_idx(idx).band_colors()
+    let st = v.style(ui.Style {
+        radius: 8.0
+        corners: .Squircle
+        bg: .Some(if active { c_rgb(UI_ACTIVE) } else { c_rgba(0xffffffu32, 0.025) })
+        hover_bg: .Some(if active { c_rgb(UI_ACTIVE) } else { c_rgba(0xffffffu32, 0.06) })
+        border_w: if active { 1.0 } else { 0.0 }
+        border: .Some(c_rgba(0xffffffu32, 0.20))
+        pad: ui.Insets.xy(6.0, 5.0)
+    })
+    let nm_st = v.style(ui.Style {
+        font: ui.Font.sized(9.8, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(if active { c_rgb(UI_TEXT) } else { c_rgb(UI_MUTED) })
+    })
+    v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st }, |mut v| {
+        v.on_click(.SetTheme(idx))
+        let bar_st = v.style(ui.Style { corners: .Capsule, clip_children: true })
+        v.row("sws", ui.Box { h: .Fixed { pt: 6.5 }, gap: 1.5, align: .Center, style: bar_st }, |mut v| {
+            let s0 = v.style(ui.Style { bg: .Some(ui.Color.srgb(c_w.r, c_w.g, c_w.b, 1.0)) })
+            let s1 = v.style(ui.Style { bg: .Some(ui.Color.srgb(c_l.r, c_l.g, c_l.b, 1.0)) })
+            let s2 = v.style(ui.Style { bg: .Some(ui.Color.srgb(c_f.r, c_f.g, c_f.b, 1.0)) })
+            let s3 = v.style(ui.Style { bg: .Some(ui.Color.srgb(c_b.r, c_b.g, c_b.b, 1.0)) })
+            v.rect("a", ui.Box { w: .Fill, h: .Fill, style: s0 })
+            v.rect("b", ui.Box { w: .Fill, h: .Fill, style: s1 })
+            v.rect("c", ui.Box { w: .Fill, h: .Fill, style: s2 })
+            v.rect("d", ui.Box { w: .Fill, h: .Fill, style: s3 })
+        })
+        v.text("nm", name, nm_st)
+    })
+}
+
+/// Clean borderless 3x2 filament palette selector.
+pub fn ui_palette_grid(mut v: ui.View<StudioMsg>, key: str, active_idx: u64) {
+    v.col(key, ui.Box { h: .Hug, gap: 4.0 }, |mut v| {
+        v.row("r1", ui.Box { h: .Hug, gap: 4.0 }, |mut v| {
+            palette_tile(mut v, 0u64, "Architect", active_idx == 0u64)
+            palette_tile(mut v, 1u64, "Terracotta", active_idx == 1u64)
+            palette_tile(mut v, 2u64, "Carto", active_idx == 2u64)
+        })
+        v.row("r2", ui.Box { h: .Hug, gap: 4.0 }, |mut v| {
+            palette_tile(mut v, 3u64, "Nordic", active_idx == 3u64)
+            palette_tile(mut v, 4u64, "Topo", active_idx == 4u64)
+            palette_tile(mut v, 5u64, "Mono", active_idx == 5u64)
+        })
+    })
+}
+
+/// Ultra-slim monochrome slider (or sky accent for Z-Cut slicer).
+pub fn ui_slider(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    value: f32,
+    spec: ui.kit.SliderSpec,
+    sky_accent: bool,
+    on_change: |f32| -> StudioMsg,
+) {
+    let width = if spec.width > 0.0 && std.f32.is_finite(spec.width) { spec.width } else { 180.0 }
+    let lo = spec.min
+    let hi = if spec.max > spec.min { spec.max } else { spec.min + 1.0 }
+    let step = if spec.step > 0.0 { spec.step } else { 1.0 }
+    let ratio = std.f32.clamp((value - lo) / (hi - lo), 0.0, 1.0)
+    let thumb_sz: f32 = 12.0
+    let travel = std.f32.max(0.0, width - thumb_sz)
+    let thumb_x = travel * ratio
+    let fill_w = if ratio > 0.0 { thumb_x + thumb_sz * 0.5 } else { 0.0 }
+    let pct = std.f32.round(ratio * 100.0).to_u64()
+    let fill_c = if sky_accent { c_rgb(UI_SLICE) } else { c_rgb(0xd4d4d8u32) }
+
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 18.0 } }, |mut v| {
+        let owner = v.scope_id().child("action")
+        let next_up = std.f32.clamp(value + step, lo, hi)
+        let next_dn = std.f32.clamp(value - step, lo, hi)
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, on_change(next_up))
+        v.describe_u64(0u8, pct)
+        v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
+            if ev.kind is .Cancel { return .None }
+            let span = ev.rect.w - thumb_sz
+            let r = if span > 0.0 { (ev.x - ev.rect.x - thumb_sz * 0.5) / span } else { 0.0 }
+            let raw = lo + std.f32.clamp(r, 0.0, 1.0) * (hi - lo)
+            let snapped = std.f32.clamp(lo + std.f32.round((raw - lo) / step) * step, lo, hi)
+            if snapped == value { .None } else { .Some(on_change(snapped)) }
+        })
+        v.on_key(.Left, ui.Mods {}, on_change(next_dn))
+        v.on_key(.Down, ui.Mods {}, on_change(next_dn))
+        v.on_key(.Right, ui.Mods {}, on_change(next_up))
+        v.on_key(.Up, ui.Mods {}, on_change(next_up))
+        v.on_key(.Home, ui.Mods {}, on_change(lo))
+        v.on_key(.End, ui.Mods {}, on_change(hi))
+
+        v.stack("visual", ui.Box.fill(), |mut v| {
+            v.decorative()
+            v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                let track_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(c_rgb(0x27272eu32))
+                    clip_children: true
+                })
+                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: 3.5 }, style: track_st }, |mut v| {
+                    let fill_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(fill_c)
+                        opacity: if ratio > 0.0 { 1.0 } else { 0.0 }
+                    })
+                    v.col("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }, |mut _v| {})
+                })
+            })
+            v.row("thumb_row", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                if thumb_x > 0.0 {
+                    v.rect("pad", ui.Box { w: .Fixed { pt: thumb_x }, h: .Fixed { pt: 1.0 } })
+                }
+                let th_st = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(c_rgb(0xf4f4f6u32))
+                    shadow_blur: 5.0
+                    shadow_dy: 1.0
+                    shadow_alpha: 0.45
+                    focus_for: owner
+                })
+                v.rect("thumb", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: th_st })
+            })
+        })
+    })
+}
+
+/// Minimal Apple-style monochrome toggle switch.
+pub fn ui_switch(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: StudioMsg,
+) {
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(if checked { c_rgb(UI_CTA_BG) } else { c_rgb(0x27272fu32) })
+        pad: ui.Insets.all(2.0)
+    })
+    let knob_st = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(c_rgb(if checked { 0x111114u32 } else { 0x8e8e98u32 }))
+    })
+    let l_st = v.style(ui.Style {
+        font: ui.Font.sized(10.8, ui.FACE_MEDIUM)
+        color: .Some(c_rgb(if checked { UI_TEXT_SUB } else { UI_MUTED }))
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }, |mut v| {
+        v.on_click(move msg)
+        v.text("lbl", label, l_st)
+        v.row("trk", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 16.0 }, style: track_st, align: .Center, justify: if checked { .End } else { .Start } }, |mut v| {
+            v.rect("knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob_st })
+        })
+    })
+}
+
+/// Quiet recessed input field with Enter / Up / Down / Escape / multi-click support.
+pub fn ui_field(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    f: ui.TextField,
+    target: TextFieldId,
+    move submit_msg: StudioMsg,
+    on_edit: |move ui.FieldChange| -> StudioMsg,
+) {
+    let id = v.scope_id().child(key)
+    let st = if target is .Search {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(9.0, 5.0)
+            radius: 8.0
+            corners: .Squircle
+            bg: .Some(ui.Color.clear())
+            color: .Some(c_rgb(UI_TEXT))
+            font: ui.Font.sized(11.6, ui.FACE_REGULAR)
+        })
+    } else {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 7.0)
+            radius: 8.0
+            corners: .Squircle
+            focus_for: id
+            bg: .Some(c_rgb(UI_WELL))
+            color: .Some(c_rgb(UI_TEXT))
+            font: ui.Font.sized(11.6, ui.FACE_REGULAR)
+            border_w: 0.0
+            hover_border: .Some(c_rgba(0xffffffu32, 0.12))
+        })
+    }
+    v.text_field(key, label, f, .{ style: st }, |move c| on_edit(move c))
+    v.on_key(.Enter, ui.Mods {}, move submit_msg)
+    if target is .Search {
+        v.on_key(.Down, ui.Mods {}, .MoveSuggestion(1))
+        v.on_key(.Up, ui.Mods {}, .MoveSuggestion(-1))
+        v.on_key(.Escape, ui.Mods {}, .DismissSuggestions)
+    }
+    v.on_input(|move ev| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Down { button: .Left, clicks } if clicks >= 2u32 => {
+                .Send(.FieldMultiClick { target, clicks })
+            }
+            _ => .Pass
+        }
+    })
+}
+
+/// Quiet inline notice line with a thin 2pt vertical accent bar (no boxed background).
+pub fn ui_notice(mut v: ui.View<StudioMsg>, key: str, tone: UiTone, heading: str, body: str) {
+    let tc = tone_color(tone)
+    let bar_st = v.style(ui.Style { corners: .Capsule, bg: .Some(tc) })
+    let h_st = v.style(ui.Style { font: ui.Font.sized(11.4, ui.FACE_SEMIBOLD), color: .Some(c_rgb(UI_TEXT)) })
+    let b_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_rgb(UI_TEXT_SUB)) })
+    v.row(key, ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.rect("bar", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fixed { pt: if heading.len() > 0u64 { 26.0 } else { 16.0 } }, style: bar_st })
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 1.5 }, |mut v| {
+            if heading.len() > 0u64 { v.text("h", heading, h_st) }
+            v.text("b", body, b_st)
+        })
+    })
+}

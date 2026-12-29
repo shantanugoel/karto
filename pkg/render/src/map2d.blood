@@ -198,8 +198,8 @@ priv fn draw_compass(mut fb: Framebuffer, bearing_deg: f64) {
     let cx = fb.width.to_f32() - 36.0
     let cy: f32 = 36.0
     let rad: f32 = 20.0
-    draw_filled_disc(mut fb, cx, cy, rad, 18u8, 22u8, 30u8, 0.84)
-    fb.draw_circle_outline(cx, cy, rad, 108u8, 122u8, 142u8, 0.72)
+    draw_filled_disc(mut fb, cx, cy, rad, 16u8, 16u8, 20u8, 0.80)
+    fb.draw_circle_outline(cx, cy, rad, 255u8, 255u8, 255u8, 0.14)
 
     let br = bearing_deg.to_f32() * 0.017453292
     // True North vector in screen space (+x right, +y down) when map is rotated CCW by bearing_deg.
@@ -532,18 +532,18 @@ pub fn render_map_viewport_f(
                 let dx = px.to_f32() + 0.5 - fcx
                 if !inside_footprint_px(dx, dy, half_px, shape) {
                     let p = (row + px) * 4u64
-                    fb.rgba[p] = (fb.rgba[p].to_f32() * 0.48).to_u8()
-                    fb.rgba[p + 1u64] = (fb.rgba[p + 1u64].to_f32() * 0.48).to_u8()
-                    fb.rgba[p + 2u64] = (fb.rgba[p + 2u64].to_f32() * 0.54).to_u8()
+                    fb.rgba[p] = (fb.rgba[p].to_f32() * 0.45).to_u8()
+                    fb.rgba[p + 1u64] = (fb.rgba[p + 1u64].to_f32() * 0.45).to_u8()
+                    fb.rgba[p + 2u64] = (fb.rgba[p + 2u64].to_f32() * 0.47).to_u8()
                 }
             }
         }
     }
 
-    // Bright accent border matching the exact base shape (skip when zoomed far inside a locked area).
+    // Warm champagne base outline and glacier sky region outline.
     let max_dim = std.num.max<u64>(width, height).to_f32()
     if !overlay.cutout && half_px <= max_dim * 2.5 {
-        draw_shape_outline(mut fb, fcx, fcy, half_px, shape, 248u8, 128u8, 64u8, 0.95)
+        draw_shape_outline(mut fb, fcx, fcy, half_px, shape, 245u8, 182u8, 98u8, 0.94)
     }
 
     // Optional cyan inset outline when a geometric RegionShape sits on the base board.
@@ -557,12 +557,12 @@ pub fn render_map_viewport_f(
             _ => .None
         }
         if reg_shape_opt is .Some(rs) {
-            draw_shape_outline(mut fb, fcx, fcy, half_px * 0.82, rs, 56u8, 224u8, 255u8, 0.96)
+            draw_shape_outline(mut fb, fcx, fcy, half_px * 0.82, rs, 96u8, 205u8, 250u8, 0.95)
         }
     }
 
     // Active region boundary or polygon mask outline.
-    let (mr, mg, mb) = if overlay.exclude { (248u8, 96u8, 96u8) } else { (56u8, 224u8, 255u8) }
+    let (mr, mg, mb) = if overlay.exclude { (248u8, 113u8, 113u8) } else { (96u8, 205u8, 250u8) }
     let limit = max_dim * 4.0
     for ring in overlay.mask_rings {
         let n = ring.len()
@@ -619,17 +619,75 @@ pub fn render_map_viewport_f(
     fb.draw_line_2d(icx - 10, icy, icx + 10, icy, 255u8, 255u8, 255u8, 0.85)
     fb.draw_line_2d(icx, icy - 10, icx, icy + 10, 255u8, 255u8, 255u8, 0.85)
 
-    // Bottom-left scale bar representing 100 m / 200 m / 500 m.
-    let bar_m = if radius_m < 250.0 { 100.0 } else if radius_m < 700.0 { 200.0 } else { 500.0 }
-    let bar_px = std.f64.clamp(bar_m / std.f64.max(0.05, mpp), 24.0, 180.0).to_i64()
-    let bx0: i64 = 18
-    let by0 = height.to_i64() - 18
-    fb.draw_rect_filled(bx0 - 4, by0 - 6, bar_px + 8, 12, 16u8, 20u8, 28u8, 0.72)
-    fb.draw_thick_line_2d(bx0, by0, bx0 + bar_px, by0, 240u8, 244u8, 250u8, 0.95)
-    fb.draw_line_2d(bx0, by0 - 4, bx0, by0 + 2, 240u8, 244u8, 250u8, 0.95)
-    fb.draw_line_2d(bx0 + bar_px, by0 - 4, bx0 + bar_px, by0 + 2, 240u8, 244u8, 250u8, 0.95)
+    // Top-right crisp scale bar tucked neatly below the compass (avoids bottom floating pills).
+    let targets: [f64; 10] = [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 50000.0]
+    let bar_m: f64 = 100.0
+    let safe_mpp = std.f64.max(0.05, mpp)
+    for tm in targets {
+        let px_w = tm / safe_mpp
+        bar_m = tm
+        if px_w >= 48.0 { break }
+    }
+    let bar_px = std.f64.clamp(bar_m / safe_mpp, 36.0, 130.0).to_i64()
+    let bar_lbl = if bar_m >= 1000.0 {
+        "${core.fmt_fixed(bar_m / 1000.0, 0u64)}km"
+    } else {
+        "${core.fmt_fixed(bar_m, 0u64)}m"
+    }
+    let lbl_w = scale_label_width(bar_lbl)
+    let pill_w = std.num.max<i64>(bar_px + 16, lbl_w + 16)
+    let pill_x = width.to_i64() - pill_w - 14
+    let bx0 = pill_x + (pill_w - bar_px) / 2
+    let by0: i64 = 96
+    fb.draw_rect_filled(pill_x, by0 - 16, pill_w, 22, 16u8, 16u8, 20u8, 0.72)
+    draw_scale_label(mut fb, pill_x + (pill_w - lbl_w) / 2, by0 - 11, bar_lbl, 235u8, 235u8, 240u8, 0.94)
+    fb.draw_thick_line_2d(bx0, by0, bx0 + bar_px, by0, 235u8, 235u8, 240u8, 0.90)
+    fb.draw_line_2d(bx0, by0 - 3, bx0, by0 + 1, 235u8, 235u8, 240u8, 0.90)
+    fb.draw_line_2d(bx0 + bar_px, by0 - 3, bx0 + bar_px, by0 + 1, 235u8, 235u8, 240u8, 0.90)
 
     draw_compass(mut fb, bearing_deg)
 
     fb
+}
+
+priv fn glyph_width_5(ch: u8) -> i64 {
+    if ch == 109u8 { 5 } else if ch == 49u8 { 3 } else { 4 }
+}
+
+priv fn scale_label_width(s: str) -> i64 {
+    let w: i64 = 0
+    for i in 0u64..s.len() {
+        w = w + glyph_width_5(s.byte(i)) + 2
+    }
+    if w > 2 { w - 2 } else { 0 }
+}
+
+priv fn draw_glyph_5x5(mut fb: Framebuffer, x0: i64, y0: i64, ch: u8, r: u8, g: u8, b: u8, a: f32) {
+    let (w, rows): (u64, [u8; 5]) = match ch {
+        48u8 => (4u64, [6u8, 9u8, 9u8, 9u8, 6u8]) // 0
+        49u8 => (3u64, [2u8, 6u8, 2u8, 2u8, 7u8]) // 1
+        50u8 => (4u64, [14u8, 1u8, 6u8, 8u8, 15u8]) // 2
+        53u8 => (4u64, [15u8, 8u8, 14u8, 1u8, 14u8]) // 5
+        107u8 => (4u64, [8u8, 10u8, 12u8, 10u8, 9u8]) // k
+        109u8 => (5u64, [0u8, 26u8, 21u8, 21u8, 21u8]) // m (proper 5-wide m)
+        _ => (3u64, [0u8, 0u8, 0u8, 0u8, 0u8])
+    }
+    for ry in 0u64..5u64 {
+        let bits = rows[ry]
+        for rx in 0u64..w {
+            let mask = 1u8 << ((w - 1u64 - rx).to_u8())
+            if (bits & mask) != 0u8 {
+                fb.set_pixel(x0 + rx.to_i64(), y0 + ry.to_i64(), r, g, b, (a * 255.0).to_u8())
+            }
+        }
+    }
+}
+
+priv fn draw_scale_label(mut fb: Framebuffer, x0: i64, y0: i64, s: str, r: u8, g: u8, b: u8, a: f32) {
+    let cx = x0
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        draw_glyph_5x5(mut fb, cx, y0, ch, r, g, b, a)
+        cx = cx + glyph_width_5(ch) + 2
+    }
 }

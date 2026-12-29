@@ -85,12 +85,12 @@ priv fn draw_build_plate(mut fb: Framebuffer, vp: math.Mat4, b: core.MeshBounds)
     let step: f32 = 20.0
     let x = std.f32.floor(x0 / step) * step
     while x <= x1 {
-        draw_line_3d(mut fb, vp, core.Vec3f.new(x, y0, 0.0), core.Vec3f.new(x, y1, 0.0), 56u8, 64u8, 82u8, 0.35)
+        draw_line_3d(mut fb, vp, core.Vec3f.new(x, y0, 0.0), core.Vec3f.new(x, y1, 0.0), 82u8, 96u8, 122u8, 0.24)
         x = x + step
     }
     let y = std.f32.floor(y0 / step) * step
     while y <= y1 {
-        draw_line_3d(mut fb, vp, core.Vec3f.new(x0, y, 0.0), core.Vec3f.new(x1, y, 0.0), 56u8, 64u8, 82u8, 0.35)
+        draw_line_3d(mut fb, vp, core.Vec3f.new(x0, y, 0.0), core.Vec3f.new(x1, y, 0.0), 82u8, 96u8, 122u8, 0.24)
         y = y + step
     }
 }
@@ -191,19 +191,32 @@ pub fn render_mesh_3d_ex(
         return fb
     }
     let lp = light_params(opts.light_preset)
-    // Studio gradient backdrop tuned to the active lighting preset.
+    // Neutral gallery cyclorama spotlight + subtle corner vignette tuned to the lighting preset.
+    let w_denom = std.f32.max(1.0, (width - 1u64).to_f32())
     let h_denom = std.f32.max(1.0, (height - 1u64).to_f32())
+    let (c_top, c_bot, sp_r, sp_g, sp_b): ((f32, f32, f32), (f32, f32, f32), f32, f32, f32) = match opts.light_preset {
+        .Golden => ((20.0, 18.0, 18.0), (26.0, 22.0, 20.0), 34.0, 25.0, 18.0)
+        .Noir => ((11.0, 11.0, 13.0), (16.0, 16.0, 18.0), 22.0, 22.0, 25.0)
+        _ => ((16.0, 17.0, 20.0), (24.0, 25.0, 29.0), 20.0, 21.0, 26.0)
+    }
     for y in 0u64..height {
-        let t = y.to_f32() / h_denom
-        let rr = std.f32.clamp(lp.bg_top.0 + (lp.bg_bot.0 - lp.bg_top.0) * t, 0.0, 255.0).to_u8()
-        let gg = std.f32.clamp(lp.bg_top.1 + (lp.bg_bot.1 - lp.bg_top.1) * t, 0.0, 255.0).to_u8()
-        let bb = std.f32.clamp(lp.bg_top.2 + (lp.bg_bot.2 - lp.bg_top.2) * t, 0.0, 255.0).to_u8()
+        let ty = y.to_f32() / h_denom
+        let dy = (ty - 0.45) * 1.60
+        let base_r = c_top.0 + (c_bot.0 - c_top.0) * ty
+        let base_g = c_top.1 + (c_bot.1 - c_top.1) * ty
+        let base_b = c_top.2 + (c_bot.2 - c_top.2) * ty
         let row = y * width
         for x in 0u64..width {
+            let tx = x.to_f32() / w_denom
+            let dx = (tx - 0.50) * 1.50
+            let d2 = dx * dx + dy * dy
+            let spot = std.f32.max(0.0, 1.0 - d2 * 0.72)
+            let glow = spot * spot
+            let vig = std.f32.clamp(1.0 - d2 * 0.22, 0.68, 1.0)
             let p = (row + x) * 4u64
-            fb.rgba[p] = rr
-            fb.rgba[p + 1u64] = gg
-            fb.rgba[p + 2u64] = bb
+            fb.rgba[p] = std.f32.clamp((base_r + sp_r * glow) * vig, 0.0, 255.0).to_u8()
+            fb.rgba[p + 1u64] = std.f32.clamp((base_g + sp_g * glow) * vig, 0.0, 255.0).to_u8()
+            fb.rgba[p + 2u64] = std.f32.clamp((base_b + sp_b * glow) * vig, 0.0, 255.0).to_u8()
             fb.rgba[p + 3u64] = 255u8
         }
     }

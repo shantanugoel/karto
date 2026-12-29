@@ -2,9 +2,9 @@ namespace app
 
 pub const DEFAULT_VP_W: f32 = 880.0
 pub const DEFAULT_VP_H: f32 = 640.0
-priv const SIDEBAR_W: f32 = 368.0
-priv const CHROME_H_MAP: f32 = 240.0
-priv const CHROME_H_3D: f32 = 186.0
+priv const SIDEBAR_W: f32 = 348.0
+priv const CHROME_H_MAP: f32 = 0.0
+priv const CHROME_H_3D: f32 = 0.0
 priv const MAX_RAM_TILES: u64 = 96u64
 priv const SEARCH_DEBOUNCE_NS: u64 = 320_000_000u64
 
@@ -502,9 +502,9 @@ pub fn StudioState.fit_zoom_to_radius(mut s: StudioState) {
 }
 
 pub fn StudioState.update_viewport_size(mut s: StudioState, win_w: f32, win_h: f32, dpi: f32) -> bool {
-    let next_w = std.f32.clamp(win_w - SIDEBAR_W - 44.0, 420.0, 2200.0)
-    let next_h = std.f32.clamp(win_h - CHROME_H_MAP, 280.0, 1460.0)
-    let next_h3 = std.f32.clamp(win_h - CHROME_H_3D, 320.0, 1500.0)
+    let next_w = std.f32.clamp(win_w - SIDEBAR_W - 1.0, 420.0, 2200.0)
+    let next_h = std.f32.clamp(win_h - CHROME_H_MAP, 360.0, 1600.0)
+    let next_h3 = std.f32.clamp(win_h - CHROME_H_3D, 360.0, 1600.0)
     let next_dpi = std.f32.clamp(dpi, 1.0, 2.0)
     let changed = std.f32.abs(next_w - s.vp_w) >= 2.0
         || std.f32.abs(next_h - s.vp_h) >= 2.0
@@ -1501,147 +1501,82 @@ pub fn studio_on_pure(mut s: StudioState, move msg: StudioMsg) {
     }
 }
 
-priv fn studio_text_field(
-    mut v: ui.View<StudioMsg>,
-    key: str,
-    label: str,
-    f: ui.TextField,
-    target: TextFieldId,
-    move submit_msg: StudioMsg,
-    on_edit: |move ui.FieldChange| -> StudioMsg,
-) {
-    ui.kit.field(mut v, key, label, f, .Dark, on_edit)
-    v.on_key(.Enter, ui.Mods {}, move submit_msg)
-    if target is .Search {
-        v.on_key(.Down, ui.Mods {}, .MoveSuggestion(1))
-        v.on_key(.Up, ui.Mods {}, .MoveSuggestion(-1))
-        v.on_key(.Escape, ui.Mods {}, .DismissSuggestions)
-    }
-    v.on_input(|move ev| -> ui.Reply<StudioMsg> {
-        match ev.kind {
-            .Down { button: .Left, clicks } if clicks >= 2u32 => {
-                .Send(.FieldMultiClick { target, clicks })
-            }
-            _ => .Pass
-        }
-    })
-}
-
 priv fn dfm_row(mut v: ui.View<StudioMsg>, key: str, label: str, ok: bool, detail: str) {
-    let t = ui.Theme.dark()
-    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 6.0 }, |mut v| {
-        ui.kit.badge(mut v, "b", if ok { "PASS" } else { "FAIL" }, if ok { .Ok } else { .Danger }, .Dark)
-        let l_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 7.0 }, |mut v| {
+        let dot_st = v.style(ui.Style {
+            corners: .Circle
+            bg: .Some(ui.Color.from_rgb(if ok { UI_OK } else { UI_ERR }, 1.0))
+        })
+        v.rect("d", ui.Box { w: .Fixed { pt: 5.5 }, h: .Fixed { pt: 5.5 }, style: dot_st })
+        let l_st = v.style(ui.Style { font: ui.Font.sized(11.2, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(UI_TEXT_SUB, 1.0)) })
         v.text("lbl", label, l_st)
         v.space()
-        let d_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
+        let d_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(UI_MUTED, 1.0)) })
         v.text("det", detail, d_st)
     })
 }
 
 priv fn draw_suggestions(s: StudioState, mut v: ui.View<StudioMsg>) {
     if !s.show_suggestions || s.suggestions.len() == 0u64 { return }
-    let t = ui.Theme.dark()
     let panel_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x1e2430u32, 1.0))
-        pad: ui.Insets.all(4.0)
-        radius: 8.0
+        radius: 11.0
+        corners: .Squircle
+        bg: .Some(ui.Color.from_rgb(0x121216u32, 0.94))
+        pad: ui.Insets.all(5.0)
         border_w: 1.0
-        border: .Some(t.border)
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12))
+        shadow_blur: 20.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.50
+        overlay: true
+        blocks_input: false
+        frost: 0.50
     })
-    v.col("sugg_box", ui.Box { h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
-        for i in 0u64..s.suggestions.len() {
-            let hit = s.suggestions[i]
-            let active = s.suggestion_idx >= 0 && s.suggestion_idx.to_u64() == i
-            let row_bg = if active { t.accent.with_alpha(0.24) } else { ui.Color.clear() }
-            let row_st = v.style(ui.Style {
-                bg: .Some(row_bg)
-                hover_bg: .Some(t.accent.with_alpha(0.16))
-                pad: ui.Insets.xy(10.0, 6.0)
-                radius: 5.0
-            })
-            let title_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-            let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-            let disp = if hit.display_name.len() > 74u64 { "${core.truncate_utf8(hit.display_name, 74u64)}..." } else { hit.display_name.clone() }
-            v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, align: .Center, style: row_st }, |mut v| {
-                v.on_click(.PickSuggestion(i))
-                v.text("sn", hit.short_name, title_st)
-                if hit.boundary is .Some(_) {
-                    ui.kit.badge(mut v, "bd", "Area", .Accent, .Dark)
-                }
-                v.text("dn", disp, sub_st)
-            })
-        }
+    v.row("sugg_off", ui.Box { h: .Hug, pad: ui.Insets { left: 66.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+        v.col("sugg_box", ui.Box { w: .Fixed { pt: 344.0 }, h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
+            for i in 0u64..s.suggestions.len() {
+                let hit = s.suggestions[i]
+                let active = s.suggestion_idx >= 0 && s.suggestion_idx.to_u64() == i
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if active { ui.Color.from_rgb(0x282832u32, 0.96) } else { ui.Color.clear() })
+                    hover_bg: .Some(ui.Color.from_rgb(0x22222bu32, 0.90))
+                    pad: ui.Insets.xy(9.0, 6.0)
+                    radius: 7.0
+                    corners: .Squircle
+                })
+                let title_st = v.style(ui.Style { font: ui.Font.sized(11.6, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(UI_TEXT, 1.0)) })
+                let sub_st = v.style(ui.Style { font: ui.Font.sized(10.2, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(UI_TEXT_SUB, 1.0)) })
+                let tag_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(UI_SLICE, 1.0)) })
+                let disp = if hit.display_name.len() > 50u64 { "${core.truncate_utf8(hit.display_name, 50u64)}..." } else { hit.display_name.clone() }
+                v.row_ix(i, ui.Box { h: .Hug, gap: 7.0, align: .Center, style: row_st }, |mut v| {
+                    v.on_click(.PickSuggestion(i))
+                    v.col("tc", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                        v.row("tr", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            v.text("sn", hit.short_name, title_st)
+                            if hit.boundary is .Some(_) {
+                                v.text("bd", "Area", tag_st)
+                            }
+                        })
+                        v.text("dn", disp, sub_st)
+                    })
+                })
+            }
+        })
     })
 }
 
 priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, border: .Some(t.border) })
-    v.col("map_area", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-        // Search toolbar + zoom controls.
-        v.row("search_bar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: bar_st }, |mut v| {
-            v.col("qwrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                studio_text_field(mut v, "q", "Search city or landmark (Enter to go)", s.search_field.clone(), .Search, move .SearchSubmit, |move c| .SearchEdit(move c))
-            })
-            if s.search_field.value.len() > 0u64 {
-                ui.kit.button(mut v, "clr", "x", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearSearch)
-            }
-            if s.searching {
-                ui.kit.spinner(mut v, "srch_spin", 16.0, t.accent)
-            }
-            ui.kit.button(mut v, "go", "Search", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .SearchSubmit)
-            ui.kit.button(mut v, "zout", "-", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ZoomOut)
-            let z_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.muted) })
-            v.text("zval", "z${core.fmt_fixed(s.zoom_f, 1u64)}", z_st)
-            ui.kit.button(mut v, "zin", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ZoomIn)
-            ui.kit.button(mut v, "fit", "Fit", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .FitZoom)
-            ui.kit.button(mut v, "lck", if s.lock_area { "Locked" } else { "Lock" }, ui.kit.ButtonStyle { kind: if s.lock_area { .Primary } else { .Ghost }, size: .Sm }, .Dark, .ToggleLockArea)
-            if s.tiles_loading {
-                ui.kit.spinner(mut v, "tile_spin", 14.0, t.muted)
-            }
-            ui.kit.button(mut v, "ref", "Tiles", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .RefreshTiles)
-        })
+    let muted_c = ui.Color.from_rgb(UI_MUTED, 1.0)
+    let active_tab: u64 = if s.tab is .Preview3d { 1u64 } else { 0u64 }
+    let tabs: [str; 2] = ["1. Region", "2. 3D Preview"]
 
-        // Live type-ahead autocomplete suggestions dropdown.
-        draw_suggestions(s, mut v)
-
-        // Quick-jump city preset chips + 2D map pan/rotate mode toggle.
-        v.row("presets", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
-            v.text("plbl", "Jump:", lbl_st)
-            for i in 0u64..s.presets.len() {
-                let p = s.presets[i]
-                let kind: ui.kit.ButtonKind = if p.demo_only { .Ghost } else { .Secondary }
-                v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
-                    ui.kit.button(mut v, "p", p.name, ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, .ApplyPreset(i))
-                })
-            }
-            v.space()
-            let map_tools: [str; 4] = ["Pan", "Rot", "Mask", "Pin"]
-            ui.kit.segments(mut v, "map_tool", map_tools, s.map_tool_idx, 204.0, .Dark, |i| .SetMapTool(i))
-            let b_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
-            v.text("brg", "${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)} deg", b_st)
-            if std.f32.abs(s.bearing_deg) > 0.5 {
-                ui.kit.button(mut v, "rst_n", "Reset N", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ResetBearing)
-            }
-        })
-
-        // Interactive dynamically sized 2D map viewport (1:1 pixels with pointer events).
+    v.stack("map_area", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h } }, |mut v| {
+        // Layer 0: full-bleed interactive 2D map viewport (1:1 pointer coordinates).
         let frame_st = v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0x141922u32, 1.0))
-            radius: 10.0
-            border_w: 1.0
-            border: .Some(t.border)
+            bg: .Some(ui.Color.from_rgb(UI_BG, 1.0))
             clip_children: true
         })
-        let sugg_h = if s.show_suggestions && s.suggestions.len() > 0u64 {
-            s.suggestions.len().to_f32() * 32.0 + 18.0
-        } else {
-            0.0
-        }
-        let map_h = std.f32.max(200.0, s.vp_h - sugg_h)
-        v.col("map_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: map_h }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
+        v.col("map_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
             if !s.map_img.is_none() {
                 v.image("map_img", ui.Size { w: s.vp_w, h: s.vp_h }, s.map_img)
             } else {
@@ -1668,182 +1603,217 @@ priv fn draw_map_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
         })
 
-        let exceeds = render.crop_exceeds_view_f(std.f32.round(s.vp_w).to_u64(), std.f32.round(s.vp_h).to_u64(), s.center.lat, s.zoom_f, s.radius_m.to_f64())
-        let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if exceeds { ui.Color.from_rgb(0xfbbf24u32, 1.0) } else { t.muted }) })
-        v.row("map_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            let hint_txt = if exceeds {
-                "Crop extends past viewport! Click Fit or zoom out."
-            } else {
-                "Drag: pan | Shift-drag: rotate | Scroll: zoom | Orange=base, Cyan=region"
-            }
-            v.text("hint", hint_txt, hint_st)
-            v.space()
-            v.text("coords", "${core.fmt_fixed(s.center.lat, 4u64)}, ${core.fmt_fixed(s.center.lon, 4u64)}", hint_st)
-        })
-    })
-}
+        // Layer 1: minimal floating frosted HUD islands over open canvas.
+        v.col("map_hud", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 14.0, specified: true }, gap: 8.0 }, |mut v| {
+            // Top bar: floating search pill (clears macOS traffic lights) + centered tab switcher.
+            v.row("hud_top", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 66.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+                ui_floating_pill(mut v, "search_pill", 6.0, 4.0, |mut v| {
+                    v.col("qwrap", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug }, |mut v| {
+                        ui_field(mut v, "q", "Search city or landmark", s.search_field.clone(), .Search, move .SearchSubmit, |move c| .SearchEdit(move c))
+                    })
+                    if s.search_field.value.len() > 0u64 {
+                        ui_hud_btn(mut v, "clr", "x", false, .ClearSearch)
+                    }
+                    if s.searching {
+                        ui.kit.spinner(mut v, "srch_spin", 14.0, ui.Color.from_rgb(UI_TEXT, 1.0))
+                    }
+                    ui_hud_btn(mut v, "go", "Go", true, .SearchSubmit)
+                })
+                v.space()
+                ui_hud_tabs(mut v, "tabs", tabs, active_tab, |i| .SetTab(i))
+                v.space()
+                // Reserve top-right corner so compass and scale pill stay completely unobstructed.
+                v.rect("compass_pad", ui.Box { w: .Fixed { pt: 76.0 }, h: .Fixed { pt: 1.0 } })
+            })
 
-priv fn compact_card(
-    mut v: ui.View<StudioMsg>,
-    key: str,
-    title: str,
-    right_meta: str,
-    elevated: bool,
-    body: |mut ui.View<StudioMsg>| -> (),
-) {
-    let t = ui.Theme.dark()
-    let bg = if elevated { ui.Color.from_rgb(0x1f2530u32, 1.0) } else { t.surface }
-    let card_st = v.style(ui.Style {
-        bg: .Some(bg)
-        pad: ui.Insets.xy(11.0, 8.0)
-        radius: 9.0
-        border_w: 1.0
-        border: .Some(t.border)
-    })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let meta_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(t.muted) })
-    v.col(key, ui.Box { h: .Hug, gap: 5.0, style: card_st }, |mut v| {
-        v.row("hdr", ui.Box { h: .Hug, align: .Center, gap: 6.0 }, |mut v| {
-            v.text("t", title, title_st)
+            // Floating autocomplete popover (never shifts or clips the map).
+            draw_suggestions(s, mut v)
+
             v.space()
-            if right_meta.len() > 0u64 {
-                v.text("m", right_meta, meta_st)
+
+            // Optional crop warning tucked unobtrusively above bottom row.
+            let exceeds = render.crop_exceeds_view_f(std.f32.round(s.vp_w).to_u64(), std.f32.round(s.vp_h).to_u64(), s.center.lat, s.zoom_f, s.radius_m.to_f64())
+            if exceeds {
+                v.row("warn_row", ui.Box { h: .Hug, justify: .Center }, |mut v| {
+                    ui_floating_pill(mut v, "crop_warn", 10.0, 5.0, |mut v| {
+                        ui_status_dot(mut v, "cw", "Crop extends past view. Click Fit or zoom out.", .Warn)
+                    })
+                })
             }
+
+            // Bottom floating pills: city jump links (left) + map tools & zoom cluster (right).
+            v.row("hud_bot", ui.Box { h: .Hug, align: .Center, gap: 10.0 }, |mut v| {
+                ui_floating_pill(mut v, "jump_pill", 5.0, 4.0, |mut v| {
+                    for i in 0u64..s.presets.len() {
+                        let p = s.presets[i]
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                            ui_hud_btn(mut v, "p", p.name, false, .ApplyPreset(i))
+                        })
+                    }
+                })
+                v.space()
+                ui_floating_pill(mut v, "tools_pill", 5.0, 4.0, |mut v| {
+                    let map_tools: [str; 4] = ["Pan", "Rot", "Mask", "Pin"]
+                    for i in 0u64..4u64 {
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                            ui_hud_btn(mut v, "mt", map_tools[i], s.map_tool_idx == i, .SetMapTool(i))
+                        })
+                    }
+                    let sep_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.14)) })
+                    v.rect("sep1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 14.0 }, style: sep_st })
+                    ui_hud_btn(mut v, "zout", "-", false, .ZoomOut)
+                    let z_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(0xe0e0e8u32, 1.0)) })
+                    v.text("zval", "z${core.fmt_fixed(s.zoom_f, 1u64)}", z_st)
+                    ui_hud_btn(mut v, "zin", "+", false, .ZoomIn)
+                    ui_hud_btn(mut v, "fit", "Fit", false, .FitZoom)
+                    ui_hud_btn(mut v, "lck", if s.lock_area { "Locked" } else { "Lock" }, s.lock_area, .ToggleLockArea)
+                    if s.tiles_loading {
+                        ui.kit.spinner(mut v, "tile_spin", 12.0, muted_c)
+                    }
+                    ui_hud_btn(mut v, "ref", "Tiles", false, .RefreshTiles)
+                    if std.f32.abs(s.bearing_deg) > 0.5 {
+                        ui_hud_btn(mut v, "rst_n", "${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)}° N", true, .ResetBearing)
+                    }
+                })
+            })
         })
-        body(mut v)
     })
 }
 
 priv fn draw_map_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.text) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(10.8, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(UI_TEXT_SUB, 1.0)) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.2, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(UI_MUTED, 1.0)) })
 
-    compact_card(mut v, "base_card", "1. Base Board", if s.tile_grid == 2u64 { "400mm mural" } else { "" }, true, |mut v| {
+    v.col("s_base", ui.Box { h: .Hug, gap: 7.0 }, |mut v| {
+        ui_section_header(mut v, "hdr", "BASE", if s.tile_grid == 2u64 { "400 mm mural" } else { "" })
         let bases: [str; 4] = ["Plaque", "Coaster", "2x2 Art", "None"]
-        ui.kit.segments(mut v, "btype_s", bases, s.base_idx, 330.0, .Dark, |i| .SetBaseType(i))
+        ui_segments(mut v, "btype_s", bases, s.base_idx, 316.0, |i| .SetBaseType(i))
         if s.base_idx == 0u64 || s.base_idx == 1u64 {
-            v.text("shl", "Base Shape", lbl_st)
             let shapes: [str; 5] = ["Rect", "Round", "Circle", "Hex", "Oct"]
-            ui.kit.segments(mut v, "shape_s", shapes, s.shape_idx, 330.0, .Dark, |i| .SetShape(i))
+            let icons: [ShapeIconKind; 5] = [.Rect, .Rounded, .Circle, .Hexagon, .Octagon]
+            ui_shape_row(mut v, "shape_s", shapes, icons, s.shape_idx, 0u64, |i| .SetShape(i))
         }
         if s.base_idx == 0u64 || s.base_idx == 3u64 {
-            v.row("sz_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                ui.kit.button(mut v, "s120", "120mm", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 120.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(120.0))
-                ui.kit.button(mut v, "s180", "180mm", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 180.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(180.0))
-                ui.kit.button(mut v, "s220", "220mm", ui.kit.ButtonStyle { kind: if std.f32.abs(s.size_mm - 220.0) < 1.0 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, .SetQuickSize(220.0))
+            v.row("sz_btns", ui.Box { h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+                ui_btn(mut v, "s120", "120 mm", if std.f32.abs(s.size_mm - 120.0) < 1.0 { .Active } else { .Secondary }, true, false, true, .SetQuickSize(120.0))
+                ui_btn(mut v, "s180", "180 mm", if std.f32.abs(s.size_mm - 180.0) < 1.0 { .Active } else { .Secondary }, true, false, true, .SetQuickSize(180.0))
+                ui_btn(mut v, "s220", "220 mm", if std.f32.abs(s.size_mm - 220.0) < 1.0 { .Active } else { .Secondary }, true, false, true, .SetQuickSize(220.0))
             })
         }
     })
 
     if s.base_idx != 2u64 {
+        ui_divider(mut v, "d1")
         let r_meta = if s.base_idx == 3u64 {
             "Free cutout"
         } else if s.region_idx == 0u64 {
             "Full board"
         } else if s.region_idx <= 5u64 {
-            "Inset on base"
+            "Inset"
         } else {
-            "Custom boundary"
+            "Boundary"
         }
-        compact_card(mut v, "reg_card", "2. Region Shape", r_meta, false, |mut v| {
+        v.col("s_reg", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+            ui_section_header(mut v, "hdr", "REGION", r_meta)
             let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
-            let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
-            ui.kit.segments(mut v, "reg_r1", r1, r1_idx, 330.0, .Dark, |i| .SetRegionShape(i))
+            let i1: [ShapeIconKind; 4] = [.Fill, .Rect, .Rounded, .Circle]
+            ui_shape_row(mut v, "reg_r1", r1, i1, s.region_idx, 0u64, |i| .SetRegionShape(i))
             let r2: [str; 4] = ["Hex", "Oct", "Region", "Draw"]
-            let r2_idx = if s.region_idx >= 4u64 && s.region_idx <= 7u64 { s.region_idx - 4u64 } else { 99u64 }
-            ui.kit.segments(mut v, "reg_r2", r2, r2_idx, 330.0, .Dark, |i| .SetRegionShape(i + 4u64))
+            let i2: [ShapeIconKind; 4] = [.Hexagon, .Octagon, .Region, .Draw]
+            ui_shape_row(mut v, "reg_r2", r2, i2, s.region_idx, 4u64, |i| .SetRegionShape(i))
 
             if s.region_idx == 6u64 || s.region_idx == 7u64 || (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 {
                 if s.active_mask is .Some(m) {
                     v.row("cmask_ok", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        ui.kit.badge(mut v, "mbd", "SHAPE", .Ok, .Dark)
-                        v.text("mnm", core.truncate_utf8(m.name, 20u64), lbl_st)
+                        ui_status_dot(mut v, "mbd", core.truncate_utf8(m.name, 18u64), .Sky)
                         v.space()
-                        ui.kit.button(mut v, "mred", "Redraw", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StartDrawCutout)
-                        ui.kit.button(mut v, "mclr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                        ui_btn(mut v, "mred", "Redraw", .Ghost, true, false, false, .StartDrawCutout)
+                        ui_btn(mut v, "mclr", "Clear", .Ghost, true, false, false, .ClearMask)
                     })
                 } else if s.draft_mask_pts.len() >= 3u64 {
                     v.row("cmask_fin", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        ui.kit.button(mut v, "mfin", "Finish Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FinishDraftMask)
-                        ui.kit.button(mut v, "mclr2", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                        ui_btn(mut v, "mfin", "Finish Shape", .Active, true, false, true, .FinishDraftMask)
+                        ui_btn(mut v, "mclr2", "Clear", .Ghost, true, false, false, .ClearMask)
                     })
                 } else {
                     v.row("cmask_act", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        ui.kit.button(mut v, "mget", "Get Region Shape", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .FetchCurrentBoundary)
-                        ui.kit.button(mut v, "mdrw", "Draw Shape", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .StartDrawCutout)
+                        ui_btn(mut v, "mget", "Get Boundary", .Secondary, true, false, true, .FetchCurrentBoundary)
+                        ui_btn(mut v, "mdrw", "Draw Shape", .Ghost, true, false, true, .StartDrawCutout)
                     })
                 }
             }
         })
     }
 
-    let can_label = s.base_idx == 0u64 && (s.shape_idx == 0u64 || s.shape_idx == 1u64)
-    compact_card(mut v, "style_s_card", "3. Roads, Colors & Label", "Auto ON", false, |mut v| {
+    ui_divider(mut v, "d2")
+    v.col("s_style", ui.Box { h: .Hug, gap: 7.0 }, |mut v| {
+        ui_section_header(mut v, "hdr", "ROADS & PALETTE", "Auto")
         v.row("rd_s", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-            v.text("rl", "Roads", lbl_st)
-            v.space()
-            ui.kit.button(mut v, "rh", "Hwy", ui.kit.ButtonStyle { kind: if s.road_highways { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadHighways)
-            ui.kit.button(mut v, "ra", "Main", ui.kit.ButtonStyle { kind: if s.road_arterials { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadArterials)
-            ui.kit.button(mut v, "rloc", "Streets", ui.kit.ButtonStyle { kind: if s.road_local { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadLocal)
-            ui.kit.button(mut v, "rpth", "Paths", ui.kit.ButtonStyle { kind: if s.road_paths { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadPaths)
+            ui_toggle_pill(mut v, "rh", "Hwy", s.road_highways, .ToggleRoadHighways)
+            ui_toggle_pill(mut v, "ra", "Main", s.road_arterials, .ToggleRoadArterials)
+            ui_toggle_pill(mut v, "rloc", "Streets", s.road_local, .ToggleRoadLocal)
+            ui_toggle_pill(mut v, "rpth", "Paths", s.road_paths, .ToggleRoadPaths)
         })
-        let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
-        ui.kit.segments(mut v, "theme_s", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
+        ui_palette_grid(mut v, "theme_s", s.theme_idx)
+    })
+
+    ui_divider(mut v, "d3")
+    let can_label = s.base_idx == 0u64 && (s.shape_idx == 0u64 || s.shape_idx == 1u64)
+    v.col("s_lbl", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+        v.row("lbl_hdr", ui.Box { h: .Hug, align: .Center }, |mut v| {
+            ui_section_header(mut v, "sh", "NAMEPLATE", "")
+            v.space()
+            if can_label {
+                ui_switch(mut v, "sub_on", "Subtitle", s.show_coords, .ToggleCoords)
+            }
+        })
         if can_label {
-            v.row("lbl_hdr", ui.Box { h: .Hug, align: .Center }, |mut v| {
-                v.text("tl", "Nameplate", lbl_st)
-                v.space()
-                ui.kit.switch(mut v, "sub_on", "Subtitle", s.show_coords, .ToggleCoords, .Dark)
-            })
-            studio_text_field(mut v, "title_s", "Title on Plaque", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
+            ui_field(mut v, "title_s", "Title on plaque", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
             if s.show_coords {
-                studio_text_field(mut v, "sub_s", "Subtitle (blank = GPS coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
+                ui_field(mut v, "sub_s", "Subtitle (blank = GPS coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
             }
         } else {
-            v.text("nolbl", "Switch Base to Rect/Round Plaque to emboss a title.", sub_st)
+            v.text("nolbl", "Switch Base to Rect or Round Plaque to emboss a title.", sub_st)
         }
         if s.marker_pin is .Some(pin) {
             v.row("pin_s_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                ui.kit.badge(mut v, "p_bds", "PIN", .Warn, .Dark)
-                v.text("p_txts", "${core.fmt_fixed(pin.lat, 4u64)}, ${core.fmt_fixed(pin.lon, 4u64)}", sub_st)
+                ui_status_dot(mut v, "p_bds", "${core.fmt_fixed(pin.lat, 4u64)}, ${core.fmt_fixed(pin.lon, 4u64)}", .Warn)
                 v.space()
-                ui.kit.button(mut v, "p_clrs", "Clear Pin", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearPin)
+                ui_btn(mut v, "p_clrs", "Clear", .Ghost, true, false, false, .ClearPin)
             })
         }
+        let _ = lbl_st
     })
 }
 
 priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let modes: [str; 2] = ["Simple (Auto)", "Advanced"]
-    ui.kit.segments(mut v, "ui_mode", modes, if s.advanced_ui { 1u64 } else { 0u64 }, 344.0, .Dark, |i| .SetUiMode(i))
     if !s.advanced_ui {
         draw_map_sidebar_simple(s, mut v)
         return
     }
-    let t = ui.Theme.dark()
-    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.text) })
-    let val_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MONO), color: .Some(t.muted) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(10.8, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(UI_TEXT_SUB, 1.0)) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(10.2, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(UI_MUTED, 1.0)) })
 
     let diam_m = s.radius_m.to_f64() * 2.0
     let scale_n = std.f64.round((diam_m * 1000.0) / std.f64.max(10.0, s.size_mm.to_f64())).to_u64()
 
-    compact_card(mut v, "style_card", "Base & Region", if s.tile_grid == 2u64 { "400mm mural" } else { "Board + Inset" }, true, |mut v| {
-        v.text("bl", "Base", lbl_st)
+    v.col("a_base", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+        ui_section_header(mut v, "hdr", "BASE & REGION", if s.tile_grid == 2u64 { "400 mm mural" } else { "Board + Inset" })
         let bases: [str; 4] = ["Plaque", "Coaster", "2x2 Art", "None"]
-        ui.kit.segments(mut v, "btype", bases, s.base_idx, 330.0, .Dark, |i| .SetBaseType(i))
+        ui_segments(mut v, "btype", bases, s.base_idx, 316.0, |i| .SetBaseType(i))
         if s.base_idx != 2u64 {
-            v.text("rl", "Region", lbl_st)
             let r1: [str; 4] = ["Fill", "Rect", "Round", "Circle"]
-            let r1_idx = if s.region_idx <= 3u64 { s.region_idx } else { 99u64 }
-            ui.kit.segments(mut v, "areg1", r1, r1_idx, 330.0, .Dark, |i| .SetRegionShape(i))
+            let i1: [ShapeIconKind; 4] = [.Fill, .Rect, .Rounded, .Circle]
+            ui_shape_row(mut v, "areg1", r1, i1, s.region_idx, 0u64, |i| .SetRegionShape(i))
             let r2: [str; 4] = ["Hex", "Oct", "Region", "Draw"]
-            let r2_idx = if s.region_idx >= 4u64 && s.region_idx <= 7u64 { s.region_idx - 4u64 } else { 99u64 }
-            ui.kit.segments(mut v, "areg2", r2, r2_idx, 330.0, .Dark, |i| .SetRegionShape(i + 4u64))
+            let i2: [ShapeIconKind; 4] = [.Hexagon, .Octagon, .Region, .Draw]
+            ui_shape_row(mut v, "areg2", r2, i2, s.region_idx, 4u64, |i| .SetRegionShape(i))
         }
     })
 
-    compact_card(mut v, "area_card", "Area & Footprint", "1:$scale_n", false, |mut v| {
+    ui_divider(mut v, "d1")
+    v.col("a_area", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+        ui_section_header(mut v, "hdr", "FOOTPRINT", "1:$scale_n")
         v.row("rad_h", ui.Box { h: .Hug, gap: 2.0, align: .Center }, |mut v| {
             let rad_lbl = if s.radius_m >= 1000.0 {
                 "Radius ${core.fmt_fixed(s.radius_m.to_f64() / 1000.0, 1u64)}km"
@@ -1852,28 +1822,29 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
             v.text("l", rad_lbl, lbl_st)
             v.space()
-            ui.kit.button(mut v, "r500", "500m", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(500.0))
-            ui.kit.button(mut v, "r1k5", "1.5k", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(1500.0))
-            ui.kit.button(mut v, "r5k", "5k", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(5000.0))
-            ui.kit.button(mut v, "r12k", "12k", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(12000.0))
-            ui.kit.button(mut v, "r25k", "25k", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetRadiusQuick(25000.0))
+            ui_btn(mut v, "r500", "500m", .Ghost, true, false, false, .SetRadiusQuick(500.0))
+            ui_btn(mut v, "r1k5", "1.5k", .Ghost, true, false, false, .SetRadiusQuick(1500.0))
+            ui_btn(mut v, "r5k", "5k", .Ghost, true, false, false, .SetRadiusQuick(5000.0))
+            ui_btn(mut v, "r12k", "12k", .Ghost, true, false, false, .SetRadiusQuick(12000.0))
+            ui_btn(mut v, "r25k", "25k", .Ghost, true, false, false, .SetRadiusQuick(25000.0))
         })
-        ui.kit.slider(mut v, "rad", "Radius", radius_to_slider(s.radius_m), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 0.5, width: 326.0 }, .Dark, |val| .SetRadiusSlider(val))
+        ui_slider(mut v, "rad", "Radius", radius_to_slider(s.radius_m), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 0.5, width: 316.0 }, false, |val| .SetRadiusSlider(val))
 
         v.row("rot_h", ui.Box { h: .Hug, gap: 2.0, align: .Center }, |mut v| {
-            v.text("l", "Rot ${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)} deg", lbl_st)
+            v.text("l", "Rot ${core.fmt_fixed(s.bearing_deg.to_f64(), 0u64)}°", lbl_st)
             v.space()
-            ui.kit.button(mut v, "rm15", "-15", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StepBearing(-15.0))
-            ui.kit.button(mut v, "r0", "0 N", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ResetBearing)
-            ui.kit.button(mut v, "rp15", "+15", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StepBearing(15.0))
-            ui.kit.button(mut v, "rp45", "+45", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .StepBearing(45.0))
+            ui_btn(mut v, "rm15", "-15", .Ghost, true, false, false, .StepBearing(-15.0))
+            ui_btn(mut v, "r0", "0 N", .Ghost, true, false, false, .ResetBearing)
+            ui_btn(mut v, "rp15", "+15", .Ghost, true, false, false, .StepBearing(15.0))
+            ui_btn(mut v, "rp45", "+45", .Ghost, true, false, false, .StepBearing(45.0))
         })
-        ui.kit.slider(mut v, "rot", "Rotation", s.bearing_deg, ui.kit.SliderSpec { min: -180.0, max: 180.0, step: 1.0, width: 330.0 }, .Dark, |val| .SetBearing(val))
+        ui_slider(mut v, "rot", "Rotation", s.bearing_deg, ui.kit.SliderSpec { min: -180.0, max: 180.0, step: 1.0, width: 316.0 }, false, |val| .SetBearing(val))
 
         if s.base_idx == 0u64 || s.base_idx == 1u64 {
             v.text("bsh_l", "Base Shape", lbl_st)
             let shapes: [str; 5] = ["Rect", "Round", "Circle", "Hex", "Oct"]
-            ui.kit.segments(mut v, "shape", shapes, s.shape_idx, 330.0, .Dark, |i| .SetShape(i))
+            let icons: [ShapeIconKind; 5] = [.Rect, .Rounded, .Circle, .Hexagon, .Octagon]
+            ui_shape_row(mut v, "shape", shapes, icons, s.shape_idx, 0u64, |i| .SetShape(i))
         }
 
         v.row("sz_fr", ui.Box { h: .Hug, gap: 10.0, align: .Center }, |mut v| {
@@ -1883,55 +1854,54 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
                     v.space()
                     v.text("v", "${core.fmt_fixed(s.size_mm.to_f64(), 0u64)} mm", val_st)
                 })
-                ui.kit.slider(mut v, "sz", "Size", s.size_mm, ui.kit.SliderSpec { min: 60.0, max: 240.0, step: 5.0, width: 186.0 }, .Dark, |val| .SetSizeMm(val))
+                ui_slider(mut v, "sz", "Size", s.size_mm, ui.kit.SliderSpec { min: 60.0, max: 240.0, step: 5.0, width: 186.0 }, false, |val| .SetSizeMm(val))
             })
-            ui.kit.switch(mut v, "fr_on", "Frame", s.show_frame, .ToggleFrame, .Dark)
+            ui_switch(mut v, "fr_on", "Frame", s.show_frame, .ToggleFrame)
         })
 
-        // Show region/mask controls when a boundary or custom mask is active or Mask/Cutout tool is selected.
         if (s.active_mask is .Some(_)) || s.draft_mask_pts.len() > 0u64 || s.map_tool_idx == 2u64 || s.product_idx == 3u64 {
             v.row("mask_row", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
                 let outer_lbls: [str; 4] = ["Base", "Flat", "Cut", "Board"]
-                ui.kit.segments(mut v, "outer_m", outer_lbls, s.outer_mode_idx, 208.0, .Dark, |i| .SetOuterMode(i))
-                ui.kit.button(mut v, "m_inv", if s.mask_exclude { "Excl" } else { "Keep" }, ui.kit.ButtonStyle { kind: if s.mask_exclude { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleMaskExclude)
+                ui_segments(mut v, "outer_m", outer_lbls, s.outer_mode_idx, 198.0, |i| .SetOuterMode(i))
+                ui_btn(mut v, "m_inv", if s.mask_exclude { "Excl" } else { "Keep" }, if s.mask_exclude { .Active } else { .Ghost }, true, false, false, .ToggleMaskExclude)
                 if s.active_mask is .None && s.draft_mask_pts.len() == 0u64 {
-                    ui.kit.button(mut v, "m_fetch", "Region", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FetchCurrentBoundary)
+                    ui_btn(mut v, "m_fetch", "Fetch", .Secondary, true, false, false, .FetchCurrentBoundary)
                 } else if s.draft_mask_pts.len() >= 3u64 {
-                    ui.kit.button(mut v, "m_fin", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .FinishDraftMask)
+                    ui_btn(mut v, "m_fin", "Done", .Active, true, false, false, .FinishDraftMask)
                 }
                 v.space()
-                ui.kit.button(mut v, "m_clr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearMask)
+                ui_btn(mut v, "m_clr", "Clear", .Ghost, true, false, false, .ClearMask)
             })
         }
         if s.marker_pin is .Some(pin) {
             v.row("pin_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                ui.kit.badge(mut v, "p_bd", "PIN", .Warn, .Dark)
-                v.text("p_txt", "${core.fmt_fixed(pin.lat, 4u64)}, ${core.fmt_fixed(pin.lon, 4u64)}", val_st)
+                ui_status_dot(mut v, "p_bd", "${core.fmt_fixed(pin.lat, 4u64)}, ${core.fmt_fixed(pin.lon, 4u64)}", .Warn)
                 v.space()
-                ui.kit.button(mut v, "p_clr", "Clear Pin", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearPin)
+                ui_btn(mut v, "p_clr", "Clear", .Ghost, true, false, false, .ClearPin)
             })
         }
     })
 
-    compact_card(mut v, "print_card", "Print & Style", "X1C 256mm", false, |mut v| {
+    ui_divider(mut v, "d2")
+    v.col("a_print", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+        ui_section_header(mut v, "hdr", "PRINT", "X1C 256 mm")
         v.row("det_nz", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             v.col("det_col", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
                 v.text("l", "Detail", lbl_st)
                 let details: [str; 3] = ["Fast", "Std", "Fine"]
-                ui.kit.segments(mut v, "detail", details, s.detail_idx, 160.0, .Dark, |i| .SetDetail(i))
+                ui_segments(mut v, "detail", details, s.detail_idx, 154.0, |i| .SetDetail(i))
             })
             v.col("nz_col", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
-                v.text("l", "Nozzle (mm)", lbl_st)
+                v.text("l", "Nozzle", lbl_st)
                 let nozzles: [str; 3] = ["0.25", "0.4", "0.6"]
-                ui.kit.segments(mut v, "nozzle", nozzles, s.nozzle_idx, 160.0, .Dark, |i| .SetNozzle(i))
+                ui_segments(mut v, "nozzle", nozzles, s.nozzle_idx, 154.0, |i| .SetNozzle(i))
             })
         })
-
         v.row("lh_bs", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             v.col("lh_col", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
-                v.text("l", "Layer (mm)", lbl_st)
+                v.text("l", "Layer", lbl_st)
                 let layers: [str; 3] = ["0.12", "0.2", "0.28"]
-                ui.kit.segments(mut v, "layer", layers, s.layer_idx, 160.0, .Dark, |i| .SetLayerHeight(i))
+                ui_segments(mut v, "layer", layers, s.layer_idx, 154.0, |i| .SetLayerHeight(i))
             })
             v.col("bs_col", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
                 v.row("bs_h", ui.Box { h: .Hug, align: .Center }, |mut v| {
@@ -1939,42 +1909,43 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
                     v.space()
                     v.text("v", "${core.fmt_fixed(s.building_scale.to_f64(), 1u64)}x", val_st)
                 })
-                ui.kit.slider(mut v, "bs", "Building Scale", s.building_scale, ui.kit.SliderSpec { min: 0.5, max: 2.5, step: 0.1, width: 154.0 }, .Dark, |val| .SetBuildingScale(val))
+                ui_slider(mut v, "bs", "Building Scale", s.building_scale, ui.kit.SliderSpec { min: 0.5, max: 2.5, step: 0.1, width: 154.0 }, false, |val| .SetBuildingScale(val))
             })
         })
-
         v.text("simp_l", "Simplify", lbl_st)
         let simps: [str; 4] = ["Auto", "Off", "Light", "Strong"]
-        ui.kit.segments(mut v, "simp", simps, s.simplify_idx, 330.0, .Dark, |i| .SetSimplify(i))
+        ui_segments(mut v, "simp", simps, s.simplify_idx, 316.0, |i| .SetSimplify(i))
+    })
 
-        v.row("roads_t", ui.Box { h: .Hug, gap: 3.0, align: .Center }, |mut v| {
-            v.text("rl", "Roads", lbl_st)
-            v.space()
-            ui.kit.button(mut v, "lrh", "Hwy", ui.kit.ButtonStyle { kind: if s.road_highways { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadHighways)
-            ui.kit.button(mut v, "lra", "Main", ui.kit.ButtonStyle { kind: if s.road_arterials { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadArterials)
-            ui.kit.button(mut v, "lrl", "Streets", ui.kit.ButtonStyle { kind: if s.road_local { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadLocal)
-            ui.kit.button(mut v, "lrp", "Paths", ui.kit.ButtonStyle { kind: if s.road_paths { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleRoadPaths)
+    ui_divider(mut v, "d3")
+    v.col("a_layers", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+        ui_section_header(mut v, "hdr", "LAYERS & PALETTE", "")
+        v.row("roads_t", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            ui_toggle_pill(mut v, "lrh", "Hwy", s.road_highways, .ToggleRoadHighways)
+            ui_toggle_pill(mut v, "lra", "Main", s.road_arterials, .ToggleRoadArterials)
+            ui_toggle_pill(mut v, "lrl", "Streets", s.road_local, .ToggleRoadLocal)
+            ui_toggle_pill(mut v, "lrp", "Paths", s.road_paths, .ToggleRoadPaths)
         })
-
-        v.row("layers_t", ui.Box { h: .Hug, gap: 3.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "lb", "Bldg", ui.kit.ButtonStyle { kind: if s.show_buildings { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleBuildings)
-            ui.kit.button(mut v, "lp", "Parks", ui.kit.ButtonStyle { kind: if s.show_parks { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleParks)
-            ui.kit.button(mut v, "lw", "Water", ui.kit.ButtonStyle { kind: if s.show_water { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleWater)
-            ui.kit.button(mut v, "tr", "Hills", ui.kit.ButtonStyle { kind: if s.use_terrain { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleTerrain)
-            ui.kit.button(mut v, "am", if s.ams_4color { "4-AMS" } else { "5-Band" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ToggleAms4Color)
+        v.row("layers_t", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            ui_toggle_pill(mut v, "lb", "Bldg", s.show_buildings, .ToggleBuildings)
+            ui_toggle_pill(mut v, "lp", "Parks", s.show_parks, .ToggleParks)
+            ui_toggle_pill(mut v, "lw", "Water", s.show_water, .ToggleWater)
+            ui_toggle_pill(mut v, "tr", "Hills", s.use_terrain, .ToggleTerrain)
+            ui_toggle_pill(mut v, "am", if s.ams_4color { "4-AMS" } else { "5-Band" }, s.ams_4color, .ToggleAms4Color)
         })
+        ui_palette_grid(mut v, "theme", s.theme_idx)
+    })
 
-        let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
-        ui.kit.segments(mut v, "theme", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
-
+    ui_divider(mut v, "d4")
+    v.col("a_lbl", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
         v.row("adv_lbl_h", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            v.text("tl", "Nameplate", lbl_st)
+            ui_section_header(mut v, "sh", "NAMEPLATE", "")
             v.space()
-            ui.kit.switch(mut v, "co_sw", "Subtitle", s.show_coords, .ToggleCoords, .Dark)
+            ui_switch(mut v, "co_sw", "Subtitle", s.show_coords, .ToggleCoords)
         })
-        studio_text_field(mut v, "title", "Embossed Title (Rect/Round)", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
+        ui_field(mut v, "title", "Embossed title (Rect/Round)", s.title_field.clone(), .Title, move .BuildLiveMap, |move c| .TitleEdit(move c))
         if s.show_coords {
-            studio_text_field(mut v, "subtitle", "Subtitle (blank = auto coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
+            ui_field(mut v, "subtitle", "Subtitle (blank = auto coords)", s.subtitle_field.clone(), .Subtitle, move .BuildLiveMap, |move c| .SubtitleEdit(move c))
         }
     })
 }
@@ -1982,42 +1953,29 @@ priv fn draw_map_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
 priv fn draw_map_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
     let build_lbl = if s.building { "Building..." } else { "Build 3D Map" }
     v.row("ctas", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-        ui.kit.button(mut v, "build_live", build_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: s.building }, .Dark, .BuildLiveMap)
-        ui.kit.button(mut v, "build_demo", "Demo", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: s.building }, .Dark, .BuildDemoMap)
+        ui_cta(mut v, "build_live", build_lbl, s.building, true, .BuildLiveMap)
+        v.row("demo_w", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug }, |mut v| {
+            ui_btn(mut v, "build_demo", "Demo", .Secondary, false, s.building, true, .BuildDemoMap)
+        })
     })
 }
 
 priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, border: .Some(t.border) })
-    v.col("v3_area", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-        v.row("cam_bar", ui.Box { h: .Hug, gap: 4.0, align: .Center, style: bar_st }, |mut v| {
-            ui.kit.button(mut v, "back", "<-", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .SetTab(0u64))
-            ui.kit.button(mut v, "iso", "Iso", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(0u64))
-            ui.kit.button(mut v, "top", "Top", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(1u64))
-            ui.kit.button(mut v, "front", "Front", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CamPreset(2u64))
-            ui.kit.button(mut v, "reset", "Fit", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CamPreset(3u64))
-            let v3_tools: [str; 2] = ["Orbit", "Pan"]
-            ui.kit.segments(mut v, "v3_tool", v3_tools, s.v3_tool_idx, 100.0, .Dark, |i| .SetV3Tool(i))
-            let lights: [str; 3] = ["Studio", "Gold", "Noir"]
-            ui.kit.segments(mut v, "light", lights, s.light_idx, 180.0, .Dark, |i| .SetLightPreset(i))
-            v.space()
-            let modes: [str; 4] = ["Color", "Clay", "Elev", "DFM"]
-            ui.kit.segments(mut v, "mode", modes, s.shading_idx, 208.0, .Dark, |i| .SetShadingMode(i))
-        })
+    let active_tab: u64 = if s.tab is .Preview3d { 1u64 } else { 0u64 }
+    let tabs: [str; 2] = ["1. Region", "2. 3D Preview"]
 
+    v.stack("v3_area", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h_3d } }, |mut v| {
+        // Layer 0: full-bleed 3D studio stage.
         let frame_st = v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0x141820u32, 1.0))
-            radius: 10.0
-            border_w: 1.0
-            border: .Some(t.border)
+            bg: .Some(ui.Color.from_rgb(0x101114u32, 1.0))
             clip_children: true
         })
         v.col("v3_frame", ui.Box { w: .Fixed { pt: s.vp_w }, h: .Fixed { pt: s.vp_h_3d }, style: frame_st, align: .Center, justify: .Center }, |mut v| {
             if !s.view3d_img.is_none() && s.has_model {
                 v.image("v3_img", ui.Size { w: s.vp_w, h: s.vp_h_3d }, s.view3d_img)
             } else {
-                v.text("empty", "No 3D model built yet. Select a region and click Build 3D Map.", ui.StyleId.none())
+                let empty_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(UI_MUTED, 1.0)) })
+                v.text("empty", "Select a region and click Build 3D Map.", empty_st)
             }
         })
         v.on_input(|move ev| -> ui.Reply<StudioMsg> {
@@ -2034,22 +1992,61 @@ priv fn draw_preview_pane(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
         })
 
-        let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-        v.row("v3_foot", ui.Box { h: .Hug, align: .Center }, |mut v| {
-            v.text("hint", "Drag: orbit | Shift/Right-drag: pan | Scroll: zoom | Cmd+1/2/3/0", hint_st)
+        // Layer 1: minimal floating frosted HUD pills.
+        v.col("v3_hud", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 14.0, specified: true } }, |mut v| {
+            v.row("hud_top", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 66.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+                ui_floating_pill(mut v, "light_pill", 5.0, 4.0, |mut v| {
+                    let lights: [str; 3] = ["Studio", "Gold", "Noir"]
+                    for i in 0u64..3u64 {
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                            ui_hud_btn(mut v, "lt", lights[i], s.light_idx == i, .SetLightPreset(i))
+                        })
+                    }
+                    let sep_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.14)) })
+                    v.rect("sep_l", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 14.0 }, style: sep_st })
+                    let modes: [str; 4] = ["Color", "Clay", "Elev", "DFM"]
+                    for i in 0u64..4u64 {
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                            ui_hud_btn(mut v, "md", modes[i], s.shading_idx == i, .SetShadingMode(i))
+                        })
+                    }
+                })
+                v.space()
+                ui_hud_tabs(mut v, "tabs_v3", tabs, active_tab, |i| .SetTab(i))
+                v.space()
+                v.rect("bal", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 1.0 } })
+            })
+
             v.space()
-            if s.report is .Some(r) {
-                v.text("dim", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_y().to_f64(), 1u64)} x ${core.fmt_fixed(r.bounds.size_z().to_f64(), 1u64)} mm  (${r.tri_count} tris)", hint_st)
-            }
+
+            v.row("hud_bot", ui.Box { h: .Hug, align: .Center, gap: 10.0 }, |mut v| {
+                ui_floating_pill(mut v, "cam_pill", 5.0, 4.0, |mut v| {
+                    ui_hud_btn(mut v, "iso", "Iso", false, .CamPreset(0u64))
+                    ui_hud_btn(mut v, "top", "Top", false, .CamPreset(1u64))
+                    ui_hud_btn(mut v, "front", "Front", false, .CamPreset(2u64))
+                    ui_hud_btn(mut v, "reset", "Fit", false, .CamPreset(3u64))
+                    let sep_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.14)) })
+                    v.rect("sep_c", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 14.0 }, style: sep_st })
+                    ui_hud_btn(mut v, "orb", "Orbit", s.v3_tool_idx == 0u64, .SetV3Tool(0u64))
+                    ui_hud_btn(mut v, "pan", "Pan", s.v3_tool_idx == 1u64, .SetV3Tool(1u64))
+                })
+                v.space()
+                if s.report is .Some(r) {
+                    ui_floating_pill(mut v, "dim_pill", 10.0, 5.0, |mut v| {
+                        let dim_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(0xd4d4dcu32, 1.0)) })
+                        v.text("dim", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 1u64)} × ${core.fmt_fixed(r.bounds.size_y().to_f64(), 1u64)} × ${core.fmt_fixed(r.bounds.size_z().to_f64(), 1u64)} mm  ·  ${r.tri_count} tris", dim_st)
+                    })
+                }
+            })
         })
     })
 }
 
 priv fn draw_empty_preview_card(mut v: ui.View<StudioMsg>) {
-    ui.kit.callout(mut v, "empty_c", .Info, "No 3D model yet", "Go back to Select Region to pick a place, or build the built-in Demo City.", .Dark)
+    ui_notice(mut v, "empty_c", .Sky, "No 3D model yet", "Pick a place on the map or try the built-in Demo City.")
     v.row("empty_ctas", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-        ui.kit.button(mut v, "eb_map", "<- Back to Map", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .SetTab(0u64))
-        ui.kit.button(mut v, "eb_demo", "Try Demo City", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, .Dark, .BuildDemoMap)
+        ui_btn(mut v, "eb_map", "Back to Map", .Secondary, true, false, true, .SetTab(0u64))
+        ui_cta(mut v, "eb_demo", "Demo City", false, true, .BuildDemoMap)
     })
 }
 
@@ -2058,50 +2055,59 @@ priv fn draw_preview_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
         draw_empty_preview_card(mut v)
         return
     }
-    let t = ui.Theme.dark()
-    let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.2, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(UI_TEXT_SUB, 1.0)) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.4, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(UI_MUTED, 1.0)) })
+    let num_st = v.style(ui.Style { font: ui.Font.sized(11.4, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(UI_TEXT, 1.0)) })
 
     if s.build_warnings.len() > 0u64 {
-        ui.kit.callout(mut v, "warn_box_s", .Warn, "Note", s.build_warnings[0], .Dark)
+        ui_notice(mut v, "warn_box_s", .Warn, "Note", s.build_warnings[0])
     }
 
     if s.report is .Some(r) {
-        let heading = if r.passed { "Ready to Print (DFM PASS)" } else { "Check Print Warnings" }
-        let body = if s.auto_summary.len() > 0u64 {
-            s.auto_summary.clone()
-        } else {
-            "Watertight, manifold, zero overhangs, and grounded flat on z=0."
-        }
-        ui.kit.callout(mut v, "ready_box", if r.passed { .Ok } else { .Warn }, heading, body, .Dark)
-
-        compact_card(mut v, "x1c_s_card", "Bambu X1C Estimate", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 0u64)} mm", true, |mut v| {
+        v.col("s_print", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
+            ui_section_header(mut v, "hdr", "PRINTABILITY", "${core.fmt_fixed(r.bounds.size_x().to_f64(), 0u64)} mm")
+            let heading = if r.passed { "Ready to Print" } else { "Check Print Warnings" }
+            let body = if s.auto_summary.len() > 0u64 {
+                s.auto_summary.clone()
+            } else {
+                "Watertight, manifold, zero overhangs, flat on z=0."
+            }
+            ui_notice(mut v, "ready_box", if r.passed { .Ok } else { .Warn }, heading, body)
             if s.swap_plan is .Some(plan) {
                 let est = core.estimate_print(r, plan, s.current_profile(), s.use_terrain)
                 let hrs = est.print_minutes / 60u64
                 let mins = est.print_minutes % 60u64
                 let time_s = if hrs > 0u64 { "${hrs}h ${mins}m" } else { "${mins}m" }
-                v.row("est_s", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    ui.kit.badge(mut v, "eg", "~${core.fmt_fixed(est.filament_g, 0u64)}g PLA", .Accent, .Dark)
-                    ui.kit.badge(mut v, "et", "~$time_s", .Neutral, .Dark)
-                    ui.kit.badge(mut v, "ea", "${est.ams_slots} Colors", .Ok, .Dark)
+                v.row("est_s", ui.Box { h: .Hug, gap: 16.0, align: .Center }, |mut v| {
+                    v.col("g", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }, |mut v| {
+                        v.text("v", "~${core.fmt_fixed(est.filament_g, 0u64)} g", num_st)
+                        v.text("k", "PLA", sub_st)
+                    })
+                    v.col("t", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }, |mut v| {
+                        v.text("v", "~$time_s", num_st)
+                        v.text("k", "X1C est.", sub_st)
+                    })
+                    v.col("a", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }, |mut v| {
+                        v.text("v", "${est.ams_slots}", num_st)
+                        v.text("k", "Colors", sub_st)
+                    })
                 })
-                v.text("tip", "Drop the .3MF into Bambu Studio, pick your spools, slice & print.", sub_st)
                 v.text("rec", est.recipe, sub_st)
             }
         })
     }
 
     if s.swap_plan is .Some(plan) {
-        compact_card(mut v, "pal_s_card", "Filament Colors", "Click to recolor", false, |mut v| {
-            let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
-            ui.kit.segments(mut v, "theme2_s", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
+        ui_divider(mut v, "d1")
+        v.col("s_pal", ui.Box { h: .Hug, gap: 7.0 }, |mut v| {
+            ui_section_header(mut v, "hdr", "FILAMENT PALETTE", "Live recolor")
+            ui_palette_grid(mut v, "theme2_s", s.theme_idx)
             for i in 0u64..plan.bands.len() {
                 let b = plan.bands[i]
                 let sw_c = ui.Color.srgb(b.rgb.r, b.rgb.g, b.rgb.b, 1.0)
-                let sw_st = v.style(ui.Style { bg: .Some(sw_c), radius: 3.0, border_w: 1.0, border: .Some(t.border) })
+                let sw_st = v.style(ui.Style { bg: .Some(sw_c), radius: 3.0, corners: .Squircle })
                 v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    v.rect("sw", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_st })
+                    v.rect("sw", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw_st })
                     v.text("nm", b.name, lbl_st)
                 })
             }
@@ -2110,8 +2116,6 @@ priv fn draw_preview_sidebar_simple(s: StudioState, mut v: ui.View<StudioMsg>) {
 }
 
 priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let modes: [str; 2] = ["Simple (Auto)", "Advanced"]
-    ui.kit.segments(mut v, "ui_mode_p", modes, if s.advanced_ui { 1u64 } else { 0u64 }, 344.0, .Dark, |i| .SetUiMode(i))
     if !s.advanced_ui {
         draw_preview_sidebar_simple(s, mut v)
         return
@@ -2120,77 +2124,77 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
         draw_empty_preview_card(mut v)
         return
     }
-    let t = ui.Theme.dark()
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
-    let lbl_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.4, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(UI_MUTED, 1.0)) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(UI_TEXT_SUB, 1.0)) })
+    let num_st = v.style(ui.Style { font: ui.Font.sized(11.2, ui.FACE_TABULAR_MONO), color: .Some(ui.Color.from_rgb(UI_TEXT, 1.0)) })
 
-    // Show any build warnings (e.g. title omitted on hexagon/circle/frameless).
     if s.build_warnings.len() > 0u64 {
-        ui.kit.callout(mut v, "warn_box", .Warn, "Note", s.build_warnings[0], .Dark)
+        ui_notice(mut v, "warn_box", .Warn, "Note", s.build_warnings[0])
     }
 
-    // Bambu X1C Print Estimate & DFM Verification Card.
     if s.report is .Some(r) {
         let vol_cm3 = core.fmt_fixed(r.signed_volume_mm3 / 1000.0, 1u64)
-        compact_card(mut v, "dfm_card", "X1C Print & DFM Check", "$vol_cm3 cm^3 | X=${r.euler_char}", true, |mut v| {
+        v.col("a_dfm", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+            ui_section_header(mut v, "hdr", "DFM & ESTIMATE", "$vol_cm3 cm³ · X=${r.euler_char}")
             if s.swap_plan is .Some(plan) {
                 let est = core.estimate_print(r, plan, s.current_profile(), s.use_terrain)
                 let hrs = est.print_minutes / 60u64
                 let mins = est.print_minutes % 60u64
                 let time_s = if hrs > 0u64 { "${hrs}h ${mins}m" } else { "${mins}m" }
-                v.row("est_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    ui.kit.badge(mut v, "eg", "~${core.fmt_fixed(est.filament_g, 0u64)}g PLA", .Accent, .Dark)
-                    ui.kit.badge(mut v, "et", "~$time_s", .Neutral, .Dark)
-                    ui.kit.badge(mut v, "ea", "${est.ams_slots} AMS", .Ok, .Dark)
+                v.row("est_row", ui.Box { h: .Hug, gap: 16.0, align: .Center }, |mut v| {
+                    v.text("g", "~${core.fmt_fixed(est.filament_g, 0u64)}g PLA", num_st)
+                    v.text("t", "~$time_s", num_st)
+                    v.text("a", "${est.ams_slots} AMS", num_st)
                 })
                 v.text("recipe", est.recipe, sub_st)
             }
             dfm_row(mut v, "wt", "Watertight", r.watertight, "${r.boundary_edges} open")
             dfm_row(mut v, "mf", "2-Manifold", r.manifold_edges && r.manifold_vertices, "${r.non_manifold_edges + r.non_manifold_vertices} err")
-            dfm_row(mut v, "oh", "Overhangs <= 45 deg", r.overhang_tris == 0u64, "${r.overhang_tris} tris")
+            dfm_row(mut v, "oh", "Overhangs <= 45°", r.overhang_tris == 0u64, "${r.overhang_tris} tris")
             dfm_row(mut v, "sh", "Single Shell", r.single_shell, "${r.shell_count} shells")
             dfm_row(mut v, "gr", "Grounded (z=0)", r.grounded, "${core.fmt_fixed(r.bounds.min_z.to_f64(), 2u64)} mm")
             dfm_row(mut v, "bd", "Fits Printer Bed", r.fits_bed, "${core.fmt_fixed(r.bounds.size_x().to_f64(), 0u64)} mm")
         })
     }
 
-    // Layer-by-Layer Slicer Card.
+    ui_divider(mut v, "d1")
     let lh = s.current_profile().layer_height_mm
     let z_mm = s.slice_layer.to_f64() * lh
-    compact_card(mut v, "slice_card", "Layer Inspector", "L${s.slice_layer}/${s.total_layers} (${core.fmt_fixed(z_mm, 1u64)}mm)", false, |mut v| {
-        v.row("sl_top", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "sl_on", "Z-Cut", ui.kit.ButtonStyle { kind: if s.slice_enabled { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleSlice)
-            ui.kit.button(mut v, "dn", "-1", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSliceLayer(-1))
-            ui.kit.button(mut v, "up", "+1", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .StepSliceLayer(1))
+    v.col("a_slice", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+        ui_section_header(mut v, "hdr", "LAYER INSPECTOR", "L${s.slice_layer}/${s.total_layers} · ${core.fmt_fixed(z_mm, 1u64)} mm")
+        v.row("sl_top", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            ui_toggle_pill(mut v, "sl_on", "Z-Cut", s.slice_enabled, .ToggleSlice)
+            ui_btn(mut v, "dn", "-1", .Ghost, true, false, false, .StepSliceLayer(-1))
+            ui_btn(mut v, "up", "+1", .Ghost, true, false, false, .StepSliceLayer(1))
             v.space()
-            ui.kit.button(mut v, "col_m", if s.semantic_colors { "AMS" } else { "Z-Swap" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ToggleSemanticColors)
-            ui.kit.button(mut v, "wf", "Wire", ui.kit.ButtonStyle { kind: if s.show_wireframe { .Secondary } else { .Ghost }, size: .Sm }, .Dark, .ToggleWireframe)
+            ui_btn(mut v, "col_m", if s.semantic_colors { "AMS" } else { "Z-Swap" }, .Secondary, true, false, false, .ToggleSemanticColors)
+            ui_toggle_pill(mut v, "wf", "Wire", s.show_wireframe, .ToggleWireframe)
         })
         let max_l = std.f32.max(2.0, s.total_layers.to_f32())
-        ui.kit.slider(mut v, "sl", "Layer", s.slice_layer.to_f32(), ui.kit.SliderSpec { min: 1.0, max: max_l, step: 1.0, width: 318.0 }, .Dark, |val| .SetSliceLayer(val))
+        ui_slider(mut v, "sl", "Layer", s.slice_layer.to_f32(), ui.kit.SliderSpec { min: 1.0, max: max_l, step: 1.0, width: 316.0 }, true, |val| .SetSliceLayer(val))
         if s.swap_plan is .Some(plan) {
             if plan.band_at_layer(s.slice_layer) is .Some(band) {
                 let sw_c = ui.Color.srgb(band.rgb.r, band.rgb.g, band.rgb.b, 1.0)
-                let sw_st = v.style(ui.Style { bg: .Some(sw_c), radius: 3.0, border_w: 1.0, border: .Some(t.border) })
+                let sw_st = v.style(ui.Style { bg: .Some(sw_c), radius: 3.0, corners: .Squircle })
                 v.row("act_band", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    v.rect("sw", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_st })
+                    v.rect("sw", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw_st })
                     v.text("bn", "Active: ${band.name}", lbl_st)
                 })
             }
         }
     })
 
-    // Instant Filament Palette & Swap Schedule Card.
     if s.swap_plan is .Some(plan) {
-        compact_card(mut v, "swap_card", "Filament Palette & Swaps", "Bambu AMS / Pause", false, |mut v| {
-            let themes: [str; 6] = ["Arch", "Terra", "Carto", "Nord", "Topo", "Mono"]
-            ui.kit.segments(mut v, "theme2", themes, s.theme_idx, 330.0, .Dark, |i| .SetTheme(i))
+        ui_divider(mut v, "d2")
+        v.col("a_swaps", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+            ui_section_header(mut v, "hdr", "FILAMENT PALETTE", "Bambu AMS")
+            ui_palette_grid(mut v, "theme2", s.theme_idx)
             for i in 0u64..plan.bands.len() {
                 let b = plan.bands[i]
                 let sw_c = ui.Color.srgb(b.rgb.r, b.rgb.g, b.rgb.b, 1.0)
-                let sw_st = v.style(ui.Style { bg: .Some(sw_c), radius: 3.0, border_w: 1.0, border: .Some(t.border) })
+                let sw_st = v.style(ui.Style { bg: .Some(sw_c), radius: 3.0, corners: .Squircle })
                 v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    v.rect("sw", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 }, style: sw_st })
+                    v.rect("sw", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw_st })
                     v.text("nm", b.name, lbl_st)
                     v.space()
                     v.text("ly", "L${b.start_layer} (${core.fmt_fixed(b.start_z_mm, 1u64)} mm)", sub_st)
@@ -2202,86 +2206,106 @@ priv fn draw_preview_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
 
 priv fn draw_preview_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
     let is_grid = s.tile_grid == 2u64
-    let hdr_sub = if is_grid { "4x 200mm plates" } else { "Compressed .3MF / .STL" }
-    compact_card(mut v, "exp_card", "Export for Bambu / Slicer", hdr_sub, false, |mut v| {
-        let primary_lbl = if s.exporting {
-            "Exporting..."
-        } else if is_grid {
-            "Export 2x2 .3MF Grid"
-        } else {
-            "Export .3MF (AMS)"
-        }
-        let sec_lbl = if is_grid { "4 STL" } else { "STL" }
-        let submit_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
-        let btn_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
-        let dis = !s.has_model || s.exporting
-        studio_text_field(mut v, "out_path", "Output filename (.3mf / .stl)", s.export_field.clone(), .Export, move submit_msg, |move c| .ExportEdit(move c))
+    let primary_lbl = if s.exporting {
+        "Exporting..."
+    } else if is_grid {
+        "Export 2x2 .3MF Grid"
+    } else {
+        "Export .3MF (AMS)"
+    }
+    let sec_lbl = if is_grid { "4 STL" } else { "STL" }
+    let submit_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
+    let btn_msg: StudioMsg = if is_grid { .ExportTileGrid } else { .Export3mf }
+    let dis = !s.has_model || s.exporting
+    v.col("exp_foot", ui.Box { h: .Hug, gap: 7.0 }, |mut v| {
+        ui_section_header(mut v, "eh", "EXPORT", if is_grid { "4 × 200 mm" } else { ".3MF / .STL" })
+        ui_field(mut v, "out_path", "Output filename (.3mf / .stl)", s.export_field.clone(), .Export, move submit_msg, |move c| .ExportEdit(move c))
         v.row("exp_btns", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "save3mf", primary_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: dis }, .Dark, move btn_msg)
-            ui.kit.button(mut v, "save", sec_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: dis }, .Dark, .ExportStl)
+            ui_cta(mut v, "save3mf", primary_lbl, dis, true, move btn_msg)
+            v.row("stl_w", ui.Box { w: .Fixed { pt: 58.0 }, h: .Hug }, |mut v| {
+                ui_btn(mut v, "save", sec_lbl, .Secondary, false, dis, true, .ExportStl)
+            })
         })
         if s.export_msg.len() > 0u64 {
-            ui.kit.callout(mut v, "exp_msg", if s.export_msg.starts_with("Saved") { .Ok } else if s.export_msg.starts_with("Exporting") { .Info } else { .Warn }, "", s.export_msg, .Dark)
+            let tone: UiTone = if s.export_msg.starts_with("Saved") { .Ok } else if s.export_msg.starts_with("Exporting") { .Sky } else { .Warn }
+            ui_notice(mut v, "exp_msg", tone, "", s.export_msg)
         }
     })
 }
 
-/// Pure declarative `pkg/ui` view function for MapTo3D Studio.
+/// Pure declarative `pkg/ui` view function: edge-to-edge canvas + flush borderless graphite inspector.
 pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
-    let t = ui.Theme.dark()
-    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(14.0) })
-    let hdr_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 10.0), radius: 10.0, border_w: 1.0, border: .Some(t.border) })
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(UI_BG, 1.0)) })
+    let panel_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(UI_PANEL, 1.0)) })
+    let vdiv_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.065)) })
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }, |mut v| {
+    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }, |mut v| {
         v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, .CamPreset(0u64))
         v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, .CamPreset(1u64))
         v.key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, .CamPreset(2u64))
         v.key(.Char { ch: 48u32 }, ui.Mods { cmd: true }, .CamPreset(3u64))
         v.key(.Escape, ui.Mods {}, .DismissSuggestions)
 
-        // Header bar with navigation tabs, busy spinner, and live DFM status badge.
-        v.row("topbar", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: hdr_st }, |mut v| {
-            let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-            v.text("brand", "MapTo3D Studio", title_st)
-            let tabs: [str; 2] = ["1. Select Region", "2. 3D Preview & Layers"]
-            let active_tab: u64 = if s.tab is .Preview3d { 1u64 } else { 0u64 }
-            ui.kit.tabs(mut v, "tabs", tabs, active_tab, .Pill, .Dark, |i| .SetTab(i))
-            v.space()
-            if s.building || s.searching || s.exporting {
-                ui.kit.spinner(mut v, "top_spin", 16.0, t.accent)
-            }
-            let (badge_txt, tone): (str, ui.kit.BadgeTone) = if s.building {
-                ("BUILDING", .Accent)
-            } else if s.exporting {
-                ("EXPORTING", .Accent)
-            } else if s.report is .Some(r) {
-                if r.passed { ("DFM PASS", .Ok) } else { ("DFM WARN", .Danger) }
-            } else {
-                ("READY", .Neutral)
-            }
-            ui.kit.badge(mut v, "status_badge", badge_txt, tone, .Dark)
-        })
+        // Edge-to-edge interactive Map or 3D viewport with floating frosted controls.
+        if s.tab is .Preview3d {
+            draw_preview_pane(s, mut v)
+        } else {
+            draw_map_pane(s, mut v)
+        }
 
-        // Status strip.
-        let st_color = if s.status_is_err { ui.Color.from_rgb(0xf87171u32, 1.0) } else { t.muted }
-        let st_style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(st_color) })
-        v.text("status_line", s.status_msg, st_style)
+        // Single 1pt vertical seam separating viewport from flush inspector.
+        v.rect("seam", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: vdiv_st })
 
-        // Main split workspace: dynamically sized viewport left, scrollable inspector right.
-        v.row("main_split", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
-            if s.tab is .Preview3d {
-                draw_preview_pane(s, mut v)
-            } else {
-                draw_map_pane(s, mut v)
-            }
-            v.col("side_wrap", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 8.0 }, |mut v| {
-                v.scroll("sidebar", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-                    if s.tab is .Preview3d {
-                        draw_preview_sidebar(s, mut v)
-                    } else {
-                        draw_map_sidebar(s, mut v)
+        // Flush borderless graphite inspector column.
+        v.col("inspector", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 0.0, style: panel_st }, |mut v| {
+            // Minimal inspector header + live status caption.
+            v.col("insp_hdr", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 10.0, specified: true }, gap: 6.0 }, |mut v| {
+                v.row("brand_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                    draw_brand_mark(mut v)
+                    let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(UI_TEXT, 1.0)) })
+                    v.text("brand", "MapTo3D", title_st)
+                    v.space()
+                    if s.building || s.searching || s.exporting {
+                        ui.kit.spinner(mut v, "top_spin", 13.0, ui.Color.from_rgb(UI_TEXT, 1.0))
                     }
+                    let (badge_txt, tone): (str, UiTone) = if s.building {
+                        ("Building", .Warn)
+                    } else if s.exporting {
+                        ("Exporting", .Sky)
+                    } else if s.report is .Some(r) {
+                        if r.passed { ("DFM Pass", .Ok) } else { ("DFM Warn", .Danger) }
+                    } else {
+                        ("Ready", .Neutral)
+                    }
+                    ui_status_dot(mut v, "status_badge", badge_txt, tone)
                 })
+                let st_st = v.style(ui.Style {
+                    font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+                    color: .Some(ui.Color.from_rgb(if s.status_is_err { UI_ERR } else { UI_MUTED }, 1.0))
+                })
+                v.text("status_line", s.status_msg, st_st)
+            })
+            ui_divider(mut v, "hdr_div")
+
+            // Quiet mode switcher directly under header.
+            v.col("mode_wrap", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 6.0, specified: true } }, |mut v| {
+                let modes: [str; 2] = ["Simple", "Advanced"]
+                ui_segments(mut v, "ui_mode", modes, if s.advanced_ui { 1u64 } else { 0u64 }, 316.0, |i| .SetUiMode(i))
+            })
+
+            // Scrollable hairline-divided inspector sections (zero nested cards).
+            let scr_st = v.style(ui.Style { scroll_fade_top: 14u8 })
+            v.scroll("sidebar", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 14.0, specified: true }, gap: 12.0, style: scr_st }, |mut v| {
+                if s.tab is .Preview3d {
+                    draw_preview_sidebar(s, mut v)
+                } else {
+                    draw_map_sidebar(s, mut v)
+                }
+            })
+
+            // Sticky flush footer.
+            ui_divider(mut v, "foot_div")
+            v.col("insp_foot", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 14.0, specified: true } }, |mut v| {
                 if s.tab is .Preview3d {
                     draw_preview_footer(s, mut v)
                 } else {
