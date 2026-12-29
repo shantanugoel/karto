@@ -391,7 +391,7 @@ priv fn status_tag(ok: bool) -> str {
 /// Formats a human-readable printability audit report.
 pub fn format_report(r: DfmReport, swaps: Option<LayerSwapPlan>) -> str {
     let verdict = if r.passed { "PRINTABLE (DFM PASS)" } else { "ISSUES DETECTED (DFM FAIL)" }
-    let out = "=== MapTo3D Mesh & DFM Report: $verdict ===\n"
+    let out = "=== Karto Mesh & DFM Report: $verdict ===\n"
     out.push("Dimensions : ${fmt_fixed(r.bounds.size_x().to_f64(), 1)} x ${fmt_fixed(r.bounds.size_y().to_f64(), 1)} x ${fmt_fixed(r.bounds.size_z().to_f64(), 1)} mm\n")
     out.push("Geometry   : ${r.vertex_count} verts, ${r.edge_count} edges, ${r.tri_count} tris (Euler X=${r.euler_char})\n")
     out.push("Volume     : ${fmt_fixed(r.signed_volume_mm3 / 1000.0, 2)} cm^3\n")

@@ -2263,7 +2263,7 @@ pub fn studio_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
                 v.row("brand_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
                     draw_brand_mark(mut v)
                     let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(UI_TEXT, 1.0)) })
-                    v.text("brand", "MapTo3D", title_st)
+                    v.text("brand", "Karto", title_st)
                     v.space()
                     if s.building || s.searching || s.exporting {
                         ui.kit.spinner(mut v, "top_spin", 13.0, ui.Color.from_rgb(UI_TEXT, 1.0))
@@ -2490,7 +2490,7 @@ priv fn run_job_worker(
                 let _ = tx.try_send(.BuildDone { seq, label, hf: .Some(move hf), mesh: move mesh, report: move report, plan: move plan, warnings: move warnings, osm_map: move osm_map, osm_key, terrain: move terrain_opt, used_terrain: tuned.use_terrain, auto_note, from_cache, err: "" })
             }
             .ExportStl { seq, out_path, mesh, plan, model_name } => {
-                let bytes = core.encode_binary_stl(mesh, "MapTo3D Studio $model_name")
+                let bytes = core.encode_binary_stl(mesh, "Karto $model_name")
                 let kb = bytes.len() / 1024u64
                 let ok_w = try {
                     std.sys.Fs.write(out_path, bytes)?
@@ -2568,7 +2568,7 @@ priv fn run_job_worker(
                         let tname = "$model_name R${row + 1u64}C${col + 1u64}"
                         if as_stl {
                             let mesh = core.mesh_heightfield(hf)
-                            let bytes = core.encode_binary_stl(mesh, "MapTo3D Studio $tname")
+                            let bytes = core.encode_binary_stl(mesh, "Karto $tname")
                             let tpath = "${stem}_${tag}.stl"
                             let ok_w = try {
                                 std.sys.Fs.write(tpath, bytes)?
@@ -2653,10 +2653,10 @@ priv fn queue_visible_tiles(mut state: StudioState, tile_tx: std.sync.Sink<TileR
     }
 }
 
-/// Opens the native MapTo3D Studio desktop window with non-blocking worker threads,
+/// Opens the native Karto desktop window with non-blocking worker threads,
 /// dynamic HiDPI viewport sizing, and live type-ahead search.
 pub fn run_studio(mut state: StudioState) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, mapdata.MapHttp, mapdata.MapCache } {
-    let sh = ui.Window.open(1340.0, 860.0, "MapTo3D Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let sh = ui.Window.open(1340.0, 860.0, "Karto", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
     let _ = sh.set_min_size(1040.0, 680.0)
 

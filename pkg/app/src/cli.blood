@@ -1,10 +1,10 @@
 namespace app
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    let msg = "MapTo3D - DFM-verified real-world map to 3D printable STL generator\n\n"
+    let msg = "Karto - DFM-verified real-world map to 3D printable STL generator\n\n"
     msg.push("Usage:\n")
-    msg.push("  mapto3d                          Launch MapTo3D Studio GUI\n")
-    msg.push("  mapto3d studio [options]         Launch MapTo3D Studio GUI\n")
+    msg.push("  mapto3d                          Launch Karto Studio GUI\n")
+    msg.push("  mapto3d studio [options]         Launch Karto Studio GUI\n")
     msg.push("  mapto3d generate [options]       Fetch map data, verify DFM, and write STL\n")
     msg.push("  mapto3d inspect <file.stl>       Independently verify mesh & printability\n")
     msg.push("  mapto3d view <file.stl>          Open an existing STL in the 3D inspector\n")
@@ -52,7 +52,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     msg.push("  --input FILE.json   Load offline Overpass JSON fixture instead of fetching\n")
     msg.push("  --demo              Use built-in procedural demo city (zero network)\n")
     msg.push("  --preview FILE.ppm  Also export a 3D software-rendered PPM preview\n")
-    msg.push("  --view              Open MapTo3D Studio on the generated model\n")
+    msg.push("  --view              Open Karto Studio on the generated model\n")
     msg.push("  --cache-dir DIR     Override disk cache directory\n")
     msg.push("  --no-cache          Disable reading/writing cache\n")
     msg.push("  --refresh           Bypass cache and re-fetch live data\n")
@@ -632,7 +632,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
                     if !trep.passed { all_ok = false }
                     let tag = "r${row + 1u64}c${col + 1u64}"
                     let tp = "${stl_stem}_${tag}.stl"
-                    let tstl = core.encode_binary_stl(tmesh, "MapTo3D $label $tag")
+                    let tstl = core.encode_binary_stl(tmesh, "Karto $label $tag")
                     std.sys.Fs.write(tp, tstl) catch { e => {
                         std.sys.Stdio.eprintln("error: could not write $tp: $e")
                         return 1u8
@@ -655,7 +655,7 @@ priv fn run_generate(args: [str], mut cache_dir: str) -> u8 needs { std.sys.Fs, 
         let stats = core.sanitize_heightfield(mut hf, prof)
         let mesh = core.mesh_heightfield(hf)
         let report = core.verify_mesh(mesh, prof)
-        let stl_bytes = core.encode_binary_stl(mesh, "MapTo3D $label")
+        let stl_bytes = core.encode_binary_stl(mesh, "Karto $label")
         let stl_kb = stl_bytes.len() / 1024u64
 
         std.sys.Fs.write(out_path, stl_bytes) catch { e => {

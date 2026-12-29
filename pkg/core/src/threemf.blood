@@ -229,11 +229,11 @@ pub fn estimate_3mf_swaps(plan: LayerSwapPlan, use_terrain: bool) -> u64 {
 
 /// Builds `(3dmodel.model XML, Metadata/model_settings.config XML)` for a multi-color `.3mf` archive.
 pub fn build_3mf_xml(hf: Heightfield, plan: LayerSwapPlan, model_name: str, semantic_mode: bool) -> (str, str) {
-    let safe_name = xml_escape(if model_name.trim().len() > 0u64 { model_name.trim() } else { "MapTo3D" })
+    let safe_name = xml_escape(if model_name.trim().len() > 0u64 { model_name.trim() } else { "Karto" })
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     xml.push("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n")
     xml.push("  <metadata name=\"Title\">$safe_name</metadata>\n")
-    xml.push("  <metadata name=\"Application\">MapTo3D</metadata>\n")
+    xml.push("  <metadata name=\"Application\">Karto</metadata>\n")
     xml.push("  <resources>\n")
     xml.push("    <basematerials id=\"1\">\n")
     for i in 0u64..plan.bands.len() {
