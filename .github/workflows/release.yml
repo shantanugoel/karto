@@ -32,9 +32,10 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Check, test, and build
+      - name: Fetch packages, check, test, and build
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
           mkdir -p dist
@@ -125,11 +126,12 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Check, test, and build
+      - name: Fetch packages, check, test, and build
         env:
           BLOOD_CC: ${{ github.workspace }}/wgpu-clang
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
           mkdir -p dist
@@ -206,14 +208,16 @@ jobs:
           pwsh -File $script -Version $env:BLOOD_VERSION -InstallRoot $root -NoPathUpdate -SkipDoctor
           Add-Content -Path $env:GITHUB_PATH -Value "$root\bin"
 
-      - name: Check, test, and build
+      - name: Fetch packages, check, test, and build
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           blood --version
-          blood check
-          blood test
+          blood pkg fetch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          blood build app.main --release -o dist\karto.exe
+          blood build app.main --release -o dist\karto.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test CLI
         shell: pwsh
